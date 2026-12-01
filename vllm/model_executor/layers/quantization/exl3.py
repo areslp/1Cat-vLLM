@@ -66,10 +66,9 @@ CODEBOOK_IDS = {"mcg": 0, "mul1": 1}  # the kernels' codebook argument
 SUPPORTED_EXPERT_BITS = (2, 3, 4, 5)
 
 _EXPERT_KEY = re.compile(r"\.experts\.\d+\.")
-_EXPERT_TRELLIS = re.compile(
-    r"layers\.(\d+)\..*\.experts\.\d+\.(?:gate|up|down)_proj\.trellis$"
-)
-_LAYER_INDEX = re.compile(r"layers\.(\d+)(?:\.|$)")
+# A routed-expert MoE module, as the checkpoint names it minus its root:
+# "layers.<i>.mlp.experts".
+_EXPERT_MODULE = re.compile(r"(?:^|\.)(layers\.\d+\.mlp\.experts)(?:\.|$)")
 
 
 def normalize_tile_order(tile_order: str) -> str:
@@ -224,11 +223,13 @@ def _read_safetensors_shapes(model_name: str, revision: str | None) -> dict:
     return shapes
 
 
-def _layer_index(prefix: str) -> int | None:
-    """Decoder layer index of a module or tensor name (the roots differ between
-    checkpoint and model: "model.", "model.language_model.", ...)."""
-    found = _LAYER_INDEX.findall(prefix)
-    return int(found[-1]) if found else None
+def _expert_module(prefix: str) -> str | None:
+    """The "layers.<i>.mlp.experts" a module or tensor name belongs to, or
+    None (the roots differ between checkpoint and model: "model.",
+    "model.language_model.", ...). An MTP head's experts carry the same
+    module name but no EXL3 tensors, see Exl3Config.get_quant_method."""
+    found = _EXPERT_MODULE.search(prefix)
+    return found.group(1) if found else None
 
 
 class Exl3Config(QuantizationConfig):
@@ -241,9 +242,10 @@ class Exl3Config(QuantizationConfig):
         self.bits = bits
         self.codebook = codebook
         self.tile_order = normalize_tile_order(tile_order)
-        # Routed-expert bit width per decoder layer index, filled from the
-        # checkpoint headers by maybe_update_config.
-        self.expert_bits: dict[int, int] = {}
+        # Routed-expert bit width per checkpoint MoE module
+        # ("layers.<i>.mlp.experts"), filled from the safetensors headers by
+        # maybe_update_config.
+        self.expert_bits: dict[str, int] = {}
         # N-gram embedding table ("exl3_ngram_trellis"): bit width and number
         # of checkpoint shards, filled by maybe_update_config (None = absent).
         self.ngram_bits: int | None = None
@@ -282,11 +284,14 @@ class Exl3Config(QuantizationConfig):
 
     def maybe_update_config(self, model_name: str, hf_config=None, revision=None):
         shapes = _read_safetensors_shapes(model_name, revision)
-        bits: dict[int, set[int]] = {}
+        bits: dict[str, set[int]] = {}
         for key, shape in shapes.items():
-            m = _EXPERT_TRELLIS.search(key)
-            if m:
-                bits.setdefault(int(m.group(1)), set()).add(shape[-1] // 16)
+            if not key.endswith(".trellis") or not _EXPERT_KEY.search(key):
+                continue
+            module = _expert_module(key)
+            if module is None:
+                raise ValueError(f"EXL3: expert trellis outside a MoE module: {key}")
+            bits.setdefault(module, set()).add(shape[-1] // 16)
         mixed = {k: sorted(v) for k, v in bits.items() if len(v) > 1}
         if mixed:
             raise ValueError(
@@ -341,7 +346,13 @@ class Exl3Config(QuantizationConfig):
         if isinstance(layer, LinearBase):
             return UnquantizedLinearMethod()
         if isinstance(layer, RoutedExperts):
-            key = _layer_index(prefix)
+            # An MTP draft head built from the same checkpoint repeats the
+            # "layers.0.mlp.experts" name without EXL3 tensors (its experts
+            # are stored FP16): only a module the checkpoint quantized gets
+            # the trellis method, everything else stays unquantized.
+            if "mtp" in prefix.split("."):
+                return None
+            key = _expert_module(prefix)
             if key not in self.expert_bits:
                 raise ValueError(f"EXL3: no routed-expert tensors found for {prefix}")
             return Exl3MoEMethod(
