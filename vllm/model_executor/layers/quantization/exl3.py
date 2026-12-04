@@ -368,19 +368,17 @@ class Exl3Config(QuantizationConfig):
     ) -> Iterator[tuple]:
         """Pass a model's weight iterator through, replacing each dense EXL3
         linear (trellis/suh/svh + codebook marker) by its FP16 ``.weight`` in
-        checkpoint orientation (out_features, in_features). Expert tensors and
-        the PLE n-gram rings pass through unchanged (the MoE kernels decode the
-        former, the PLE offload process the latter). The dequantized tensors
-        are yielded at the end, once the iterator is exhausted."""
+        checkpoint orientation (out_features, in_features). Routed expert
+        markers are normalized to the MoE parameter name, and packed expert
+        weights and PLE n-gram rings retain their on-disk representation."""
         parts: dict[str, dict[str, torch.Tensor]] = {}
         suffixes = (".trellis", ".suh", ".svh", ".mcg", ".mul1", ".tile_order")
         for item in weights:
             name = item[0]
-            if (
-                name.endswith(suffixes)
-                and not _EXPERT_KEY.search(name)
-                and ".ngram_embedding." not in name
-            ):
+            if _EXPERT_KEY.search(name):
+                if name.endswith((".mcg", ".mul1")):
+                    item = (name.rsplit(".", 1)[0] + ".cb", *item[1:])
+            elif name.endswith(suffixes) and ".ngram_embedding." not in name:
                 prefix, _, kind = name.rpartition(".")
                 parts.setdefault(prefix, {})[kind] = item[1]
                 continue
