@@ -941,7 +941,7 @@ class PleOffloadRunner:
             reader = getattr(
                 getattr(layer, "ngram_embedding", None), "_cpu_reader", None
             )
-            if reader is None or reader.source_type != 20:
+            if reader is None or getattr(reader, "source_type", None) != 20:
                 return "requires_cpu_owned_iq4nl_rows"
             if getattr(layer, "_packed_result_layout", None) is None:
                 return "requires_packed_results"
@@ -1050,6 +1050,8 @@ class PleOffloadRunner:
             if row_ids is None or reader is None:
                 continue
             data = reader.data
+            if not hasattr(data, "ctypes"):
+                continue
             tables.append((row_ids, data.ctypes.data, data.shape[1], data.shape[0]))
         if not tables:
             return

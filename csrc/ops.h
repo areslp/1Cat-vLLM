@@ -496,6 +496,8 @@ void exl3_moe_mid_out(torch::Tensor out, torch::Tensor yg, torch::Tensor yu,
 void exl3_moe_post_out(torch::Tensor out, torch::Tensor yd,
                        torch::Tensor topk_ids, torch::Tensor topk_weights,
                        torch::Tensor d_svh, int64_t ksplit);
+void exl3_moe_group_out(torch::Tensor gexp, torch::Tensor rows,
+                        torch::Tensor topk_ids, int64_t num_experts);
 
 void sm70_glm53_moe_permute_q8_out(torch::Tensor input, torch::Tensor topk_ids,
                                    torch::Tensor permuted_input,

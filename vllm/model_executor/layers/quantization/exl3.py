@@ -409,7 +409,8 @@ class Exl3Config(QuantizationConfig):
 # ---------------------------------------------------------------------------
 
 
-GROUP_MIN_TOKENS = 65  # from here on, decode each expert once per <= 8 slots
+GROUP_MIN_TOKENS = 16  # fused CUDA grouping unlocks grouped decode at C8+
+MAX_WORKSPACE_CHUNK_TOKENS = 1024  # cap temporary MoE workspace peak during prefill/profiling
 
 
 def exl3_group_slots(
@@ -419,9 +420,19 @@ def exl3_group_slots(
     host syncs (CUDA-graph safe). Returns the expert of each group [G] and its
     slots [G, 8] (-1 = empty) for the worst case G = S / 8 + min(E, S); the
     groups beyond the real count are empty."""
-    ids = topk_ids.reshape(-1).long()
-    S = ids.numel()
+    flat = topk_ids.reshape(-1)
+    S = flat.numel()
     G = S // 8 + min(num_experts, S)
+    if (
+        flat.is_cuda
+        and num_experts <= 1024
+        and hasattr(torch.ops._C, "exl3_moe_group_out")
+    ):
+        gexp = torch.empty((G,), dtype=torch.int32, device=flat.device)
+        rows = torch.empty((G, 8), dtype=torch.int32, device=flat.device)
+        ops.exl3_moe_group_out(gexp, rows, flat.to(torch.int32).contiguous(), num_experts)
+        return gexp, rows
+    ids = flat.long()
     es, order = torch.sort(ids, stable=True)
     pos = torch.arange(S, device=ids.device)
     first = torch.ones(S, dtype=torch.bool, device=ids.device)
@@ -476,22 +487,27 @@ def exl3_moe_forward(
     f16 = dict(dtype=torch.float16, device=x.device)
     f32 = dict(dtype=torch.float32, device=x.device)
     xg, xu = torch.empty(S, H, **f16), torch.empty(S, H, **f16)
-    yg, yu = torch.empty(S, inter, **f32), torch.empty(S, inter, **f32)
-    hd, yd = torch.empty(S, inter, **f16), torch.empty(S, H, **f32)
-    out = torch.empty(T, H, **f32)
     ops.exl3_moe_pre_out(xg, xu, x, topk_ids, w13_suh[0], w13_suh[1])
     if T >= GROUP_MIN_TOKENS:
         gexp, rows = exl3_group_slots(topk_ids, w2_trellis.shape[0])
     else:
         gexp, rows = topk_ids.reshape(-1), None
+    yg, yu = torch.empty(S, inter, **f32), torch.empty(S, inter, **f32)
     ops.exl3_moe_gemv_out(
         yg, yu, xg, xu, w13_trellis[0], w13_trellis[1], gexp, rows, colmajor, codebook
     )
+    del xg, xu
+    hd = torch.empty(S, inter, **f16)
     ops.exl3_moe_mid_out(hd, yg, yu, topk_ids, w13_svh[0], w13_svh[1], w2_suh)
+    del yg, yu
+    yd = torch.empty(S, H, **f32)
     ops.exl3_moe_gemv_out(
         yd, None, hd, None, w2_trellis, None, gexp, rows, colmajor, codebook
     )
+    del hd
+    out = torch.empty(T, H, **f32)
     ops.exl3_moe_post_out(out, yd, topk_ids, topk_weights, w2_svh)
+    del yd
     return out
 
 
@@ -699,7 +715,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             # runner all-reduces the per-rank partial sums.
             ids = self._local_expert_ids[ids.long()]
         # Each launch covers 2 * tokens * topk grid rows (gate + up fused).
-        chunk = self.MAX_GRID_Y // (2 * ids.shape[1])
+        chunk = min(self.MAX_GRID_Y // (2 * ids.shape[1]), MAX_WORKSPACE_CHUNK_TOKENS)
         if num_tokens <= chunk:
             return self._forward(layer, x, ids, w).to(x.dtype)
         out = torch.empty_like(x)

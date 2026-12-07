@@ -395,13 +395,16 @@ class Worker(WorkerBase):
             num_workers,
             ipc_addr,
         )
-        spawn_config = self._ple_offload_spawn_config or self.vllm_config
+        spawn_config = self._ple_offload_spawn_config or deepcopy(self.vllm_config)
         self._ple_offload_spawn_config = None
         self._ple_offload_worker_handle = PleOffloadWorker.make_process(
             spawn_config,
             num_workers,
             ipc_addr,
         )
+        starter = getattr(self._ple_offload_worker_handle, "starter", None)
+        if starter is not None:
+            starter.join()
 
     def prepare_ple_offload_spawn(self) -> None:
         """Freeze the small pre-load config used by delayed hybrid spawn."""

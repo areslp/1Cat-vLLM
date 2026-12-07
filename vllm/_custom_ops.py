@@ -743,6 +743,15 @@ def exl3_moe_post_out(
     torch.ops._C.exl3_moe_post_out(out, yd, topk_ids, topk_weights, d_svh, ksplit)
 
 
+def exl3_moe_group_out(
+    gexp: torch.Tensor,
+    rows: torch.Tensor,
+    topk_ids: torch.Tensor,
+    num_experts: int,
+) -> None:
+    torch.ops._C.exl3_moe_group_out(gexp, rows, topk_ids, num_experts)
+
+
 def exl3_moe_available() -> bool:
     return hasattr(torch.ops._C, "exl3_moe_gemv_out")
 

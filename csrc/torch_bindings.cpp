@@ -1101,6 +1101,10 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "exl3_moe_post_out(Tensor(a!) out, Tensor yd, Tensor topk_ids, "
       "Tensor topk_weights, Tensor d_svh, int ksplit=1) -> ()");
   ops.impl("exl3_moe_post_out", torch::kCUDA, &exl3_moe_post_out);
+  ops.def(
+      "exl3_moe_group_out(Tensor(a!) gexp, Tensor(b!) rows, "
+      "Tensor topk_ids, int num_experts) -> ()");
+  ops.impl("exl3_moe_group_out", torch::kCUDA, &exl3_moe_group_out);
 
   ops.def(
       "sm70_glm53_moe_permute_q8_out("

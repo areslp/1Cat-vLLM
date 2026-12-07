@@ -1026,3 +1026,85 @@ void exl3_moe_post_out(torch::Tensor out, torch::Tensor yd,
       out.data_ptr<float>(), k, topk, static_cast<int>(ksplit), split_rows);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+
+
+// Fused CUDA-graph-safe slot grouping by local expert id (skips -1 slots).
+// Writes gexp[G] (-1 for unused groups) and rows[G, 8] (-1 for empty lanes).
+__global__ void exl3_group_slots_kernel(const int* __restrict__ eid, int S,
+                                        int E, int G, int* __restrict__ gexp,
+                                        int* __restrict__ rows) {
+  extern __shared__ int smem[];
+  int* counts = smem;            // [E]
+  int* gbase = smem + E;         // [E]
+  int* cursor = smem + 2 * E;    // [E]
+
+  for (int e = threadIdx.x; e < E; e += blockDim.x) {
+    counts[e] = 0;
+    cursor[e] = 0;
+  }
+  for (int g = threadIdx.x; g < G; g += blockDim.x) {
+    gexp[g] = -1;
+  }
+  for (int i = threadIdx.x; i < G * 8; i += blockDim.x) {
+    rows[i] = -1;
+  }
+  __syncthreads();
+
+  for (int s = threadIdx.x; s < S; s += blockDim.x) {
+    int e = eid[s];
+    if (e >= 0 && e < E) {
+      atomicAdd(&counts[e], 1);
+    }
+  }
+  __syncthreads();
+
+  if (threadIdx.x == 0) {
+    int acc = 0;
+    for (int e = 0; e < E; ++e) {
+      gbase[e] = acc;
+      acc += (counts[e] + 7) >> 3;
+    }
+  }
+  __syncthreads();
+
+  for (int e = threadIdx.x; e < E; e += blockDim.x) {
+    int ng = (counts[e] + 7) >> 3;
+    int b = gbase[e];
+    for (int k = 0; k < ng; ++k) {
+      gexp[b + k] = e;
+    }
+  }
+  __syncthreads();
+
+  for (int s = threadIdx.x; s < S; s += blockDim.x) {
+    int e = eid[s];
+    if (e >= 0 && e < E) {
+      int pos = atomicAdd(&cursor[e], 1);
+      int g = gbase[e] + (pos >> 3);
+      rows[g * 8 + (pos & 7)] = s;
+    }
+  }
+}
+
+void exl3_moe_group_out(torch::Tensor gexp, torch::Tensor rows,
+                        torch::Tensor topk_ids, int64_t num_experts) {
+  check_cuda(gexp, "gexp", at::kInt, 1, topk_ids);
+  check_cuda(rows, "rows", at::kInt, 2, topk_ids);
+  check_cuda(topk_ids, "topk_ids", at::kInt, 1, topk_ids);
+  const int S = static_cast<int>(topk_ids.size(0));
+  const int E = static_cast<int>(num_experts);
+  const int G = static_cast<int>(gexp.size(0));
+  TORCH_CHECK(E > 0 && E <= 1024, "exl3_moe_group_out: num_experts out of range");
+  TORCH_CHECK(rows.size(0) == G && rows.size(1) == 8,
+              "exl3_moe_group_out: rows shape mismatch");
+  TORCH_CHECK(G >= S / 8 + std::min(E, S),
+              "exl3_moe_group_out: gexp buffer too small");
+  if (G == 0) return;
+  const at::cuda::OptionalCUDAGuard guard(topk_ids.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  size_t smem_bytes = static_cast<size_t>(3 * E) * sizeof(int);
+  exl3_group_slots_kernel<<<1, 256, smem_bytes, stream>>>(
+      topk_ids.data_ptr<int>(), S, E, G, gexp.data_ptr<int>(),
+      rows.data_ptr<int>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
