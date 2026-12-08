@@ -409,28 +409,77 @@ class Exl3Config(QuantizationConfig):
 # ---------------------------------------------------------------------------
 
 
-GROUP_MIN_TOKENS = 16  # fused CUDA grouping unlocks grouped decode at C8+
+GROUP_MIN_TOKENS = int(os.environ.get("VLLM_EXL3_GROUP_MIN_TOKENS", "16"))
+PREFILL_GROUP_M16_MIN_TOKENS = int(os.environ.get("VLLM_EXL3_M16_MIN_TOKENS", "512"))
+PREFILL_GROUP_M32_MIN_TOKENS = int(os.environ.get("VLLM_EXL3_M32_MIN_TOKENS", "999999"))
+DECODE_KSPLIT_W13 = int(os.environ.get("VLLM_EXL3_DECODE_KSPLIT_W13", "2"))
+DECODE_KSPLIT_W2 = int(os.environ.get("VLLM_EXL3_DECODE_KSPLIT_W2", "1"))
+DECODE_KSPLIT_MAX_TOKENS = int(os.environ.get("VLLM_EXL3_KSPLIT_MAX_TOKENS", "48"))
 MAX_WORKSPACE_CHUNK_TOKENS = 1024  # cap temporary MoE workspace peak during prefill/profiling
+_DECODE_WS_MAX_TOKENS = 64
+_DECODE_WS_CACHE: dict[tuple[int, int, int, int, int, int], dict[str, torch.Tensor]] = {}
+
+
+def _get_exl3_decode_ws(
+    device: torch.device,
+    max_s: int,
+    H: int,
+    inter: int,
+    max_g: int,
+    max_ksplit_w13: int,
+    max_ksplit_w2: int,
+) -> dict[str, torch.Tensor]:
+    """Reusable per-device decode scratch workspace shared across layers & CUDA graphs."""
+    key = (device.index or 0, max_s, H, inter, max_g, max_ksplit_w13 * 16 + max_ksplit_w2)
+    ws = _DECODE_WS_CACHE.get(key)
+    if ws is None:
+        # buf_a holds (xg, xu) [2*S*H fp16] OR yd [ksplit_w2*S*H fp32] (non-overlapping lifetimes!)
+        buf_a_bytes = max(2 * max_s * H * 2, max_ksplit_w2 * max_s * H * 4)
+        # buf_b holds (yg, yu) [2*ksplit_w13*S*inter fp32] OR hd [S*inter fp16]
+        buf_b_bytes = max(2 * max_ksplit_w13 * max_s * inter * 4, max_s * inter * 2)
+        ws = {
+            "buf_a": torch.empty(buf_a_bytes, dtype=torch.uint8, device=device),
+            "buf_b": torch.empty(buf_b_bytes, dtype=torch.uint8, device=device),
+            "hd": torch.empty((max_s, inter), dtype=torch.float16, device=device),
+            "gexp": torch.empty((max_g,), dtype=torch.int32, device=device),
+            "rows": torch.empty((max_g, 8), dtype=torch.int32, device=device),
+        }
+        _DECODE_WS_CACHE[key] = ws
+    return ws
 
 
 def exl3_group_slots(
-    topk_ids: torch.Tensor, num_experts: int
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    group_m: int = 8,
+    gexp_buf: torch.Tensor | None = None,
+    rows_buf: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Group slots (s = token * topk + j) by expert, up to 8 per group, without
-    host syncs (CUDA-graph safe). Returns the expert of each group [G] and its
-    slots [G, 8] (-1 = empty) for the worst case G = S / 8 + min(E, S); the
-    groups beyond the real count are empty."""
+    """Deterministically group slots (s = token * topk + j) by expert, up to
+    ``group_m`` (8, 16, or 32) per group, without host syncs (CUDA-graph safe)."""
     flat = topk_ids.reshape(-1)
     S = flat.numel()
-    G = S // 8 + min(num_experts, S)
+    G = S // group_m + min(num_experts, S)
     if (
         flat.is_cuda
         and num_experts <= 1024
         and hasattr(torch.ops._C, "exl3_moe_group_out")
     ):
-        gexp = torch.empty((G,), dtype=torch.int32, device=flat.device)
-        rows = torch.empty((G, 8), dtype=torch.int32, device=flat.device)
-        ops.exl3_moe_group_out(gexp, rows, flat.to(torch.int32).contiguous(), num_experts)
+        gexp = (
+            gexp_buf[:G]
+            if gexp_buf is not None and gexp_buf.numel() >= G
+            else torch.empty((G,), dtype=torch.int32, device=flat.device)
+        )
+        rows = (
+            rows_buf[:G, :group_m]
+            if rows_buf is not None
+            and rows_buf.shape[0] >= G
+            and rows_buf.shape[1] == group_m
+            else torch.empty((G, group_m), dtype=torch.int32, device=flat.device)
+        )
+        ops.exl3_moe_group_out(
+            gexp, rows, flat.to(torch.int32).contiguous(), num_experts
+        )
         return gexp, rows
     ids = flat.long()
     es, order = torch.sort(ids, stable=True)
@@ -439,12 +488,12 @@ def exl3_group_slots(
     first[1:] = es[1:] != es[:-1]
     start = torch.cummax(torch.where(first, pos, torch.zeros_like(pos)), 0).values
     in_run = pos - start
-    gid = torch.cumsum((in_run % 8 == 0).long(), 0) - 1
-    rows = torch.full((G * 8,), -1, dtype=torch.int32, device=ids.device)
-    rows[gid * 8 + in_run % 8] = order.int()
-    gexp = torch.zeros(G, dtype=torch.int32, device=ids.device)
+    gid = torch.cumsum((in_run % group_m == 0).long(), 0) - 1
+    rows = torch.full((G * group_m,), -1, dtype=torch.int32, device=ids.device)
+    rows[gid * group_m + in_run % group_m] = order.int()
+    gexp = torch.full((G,), -1, dtype=torch.int32, device=ids.device)
     gexp[gid] = es.int()
-    return gexp, rows.view(G, 8)
+    return gexp, rows.view(G, group_m)
 
 
 def exl3_strip_major_(trellis: torch.Tensor) -> torch.Tensor:
@@ -482,14 +531,82 @@ def exl3_moe_forward(
     out as in Exl3MoEMethod, trellis tensors in strip-major order
     (``exl3_strip_major_``)."""
     T, H = x.shape
-    S = T * topk_ids.shape[1]
+    topk = topk_ids.shape[1]
+    S = T * topk
+    E = w2_trellis.shape[0]
     inter = w2_trellis.shape[1] * 16
     f16 = dict(dtype=torch.float16, device=x.device)
     f32 = dict(dtype=torch.float32, device=x.device)
+
+    ksplit_w13 = (
+        DECODE_KSPLIT_W13
+        if (T <= DECODE_KSPLIT_MAX_TOKENS and (H // 16) % (4 * DECODE_KSPLIT_W13) == 0)
+        else 1
+    )
+    ksplit_w2 = (
+        DECODE_KSPLIT_W2
+        if (T <= DECODE_KSPLIT_MAX_TOKENS and (inter // 16) % (4 * DECODE_KSPLIT_W2) == 0)
+        else 1
+    )
+
+    # Reuse a compact persistent scratch buffer during decode / CUDA Graph capture
+    # to avoid duplicating intermediates across 48 layers and captured batch sizes.
+    use_ws = T <= _DECODE_WS_MAX_TOKENS and x.is_cuda
+    if use_ws:
+        max_s = _DECODE_WS_MAX_TOKENS * topk
+        max_g = max_s // 8 + min(E, max_s)
+        ws = _get_exl3_decode_ws(
+            x.device, max_s, H, inter, max_g, max(DECODE_KSPLIT_W13, 1), max(DECODE_KSPLIT_W2, 1)
+        )
+        ba = ws["buf_a"]
+        bb = ws["buf_b"]
+        xg = ba[: S * H * 2].view(torch.float16).view(S, H)
+        xu = ba[S * H * 2 : 2 * S * H * 2].view(torch.float16).view(S, H)
+        ops.exl3_moe_pre_out(xg, xu, x, topk_ids, w13_suh[0], w13_suh[1])
+        if T >= GROUP_MIN_TOKENS:
+            gexp, rows = exl3_group_slots(
+                topk_ids, E, 8, gexp_buf=ws["gexp"], rows_buf=ws["rows"]
+            )
+        else:
+            gexp, rows = topk_ids.reshape(-1), None
+        y13_rows = S * ksplit_w13
+        yg = bb[: y13_rows * inter * 4].view(torch.float32).view(y13_rows, inter)
+        yu = (
+            bb[y13_rows * inter * 4 : 2 * y13_rows * inter * 4]
+            .view(torch.float32)
+            .view(y13_rows, inter)
+        )
+        ops.exl3_moe_gemv_out(
+            yg, yu, xg, xu, w13_trellis[0], w13_trellis[1], gexp, rows, colmajor, codebook
+        )
+        # xg/xu in buf_a are now dead; keep hd separate so yd can safely reuse buf_a.
+        hd = ws["hd"][:S]
+        ops.exl3_moe_mid_out(
+            hd, yg, yu, topk_ids, w13_svh[0], w13_svh[1], w2_suh, 0.0, ksplit_w13
+        )
+        y2_rows = S * ksplit_w2
+        yd = ba[: y2_rows * H * 4].view(torch.float32).view(y2_rows, H)
+        ops.exl3_moe_gemv_out(
+            yd, None, hd, None, w2_trellis, None, gexp, rows, colmajor, codebook
+        )
+        out = torch.empty(T, H, **f32)
+        ops.exl3_moe_post_out(out, yd, topk_ids, topk_weights, w2_svh, ksplit_w2)
+        return out
+
+    # Eager prefill path: select multi-tile group size M=32 / M=16 / M=8
+    if T >= PREFILL_GROUP_M32_MIN_TOKENS:
+        group_m = 32
+    elif T >= PREFILL_GROUP_M16_MIN_TOKENS:
+        group_m = 16
+    elif T >= GROUP_MIN_TOKENS:
+        group_m = 8
+    else:
+        group_m = 0
+
     xg, xu = torch.empty(S, H, **f16), torch.empty(S, H, **f16)
     ops.exl3_moe_pre_out(xg, xu, x, topk_ids, w13_suh[0], w13_suh[1])
-    if T >= GROUP_MIN_TOKENS:
-        gexp, rows = exl3_group_slots(topk_ids, w2_trellis.shape[0])
+    if group_m > 0:
+        gexp, rows = exl3_group_slots(topk_ids, E, group_m)
     else:
         gexp, rows = topk_ids.reshape(-1), None
     yg, yu = torch.empty(S, inter, **f32), torch.empty(S, inter, **f32)

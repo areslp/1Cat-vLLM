@@ -1052,6 +1052,22 @@ std::vector<torch::Tensor> gguf_dmv13_decode_pack(torch::Tensor raw,
                                                   int64_t num_threads);
 void ple_fast_lane_stop(int64_t handle);
 
+int64_t ple_fast_lane_trellis_start(
+    torch::Tensor request, int64_t max_reqs, int64_t max_tokens,
+    std::vector<int64_t> shard_ptrs, int64_t shard_rows, int64_t src_row_bytes,
+    int64_t num_rows, int64_t K, torch::Tensor head_bias,
+    std::vector<int64_t> multipliers, std::vector<int64_t> sizes,
+    std::vector<int64_t> offsets, int64_t eos, std::vector<int64_t> result_ptrs,
+    std::vector<int64_t> flag_ptrs, int64_t cache_bytes, int64_t idle_spin_us,
+    bool clamp_tokens, std::optional<torch::Tensor> draft_ring,
+    int64_t ring_reqs, int64_t ring_spec, int64_t num_threads);
+torch::Tensor ple_fast_lane_trellis_stats(int64_t handle);
+void ple_fast_lane_trellis_stop(int64_t handle);
+torch::Tensor exl3_ngram_trellis_decode_rows_cpu(
+    std::vector<int64_t> shard_ptrs, int64_t shard_rows, int64_t src_row_bytes,
+    int64_t num_rows, int64_t K, torch::Tensor head_bias,
+    torch::Tensor head_offsets, torch::Tensor row_ids, int64_t num_threads);
+
 void gguf_lattice_dequantize_sm70_out(torch::Tensor out, torch::Tensor weight,
                                       torch::Tensor stats, int64_t source_type,
                                       int64_t group_size);

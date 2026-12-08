@@ -78,6 +78,15 @@ from vllm.v1.ple_offload.protocol import (
 
 logger = init_logger(__name__)
 
+def _ensure_trellis_fast_lane_ops() -> bool:
+    if hasattr(torch.ops._C, "ple_fast_lane_trellis_start"):
+        return True
+    lib_path = os.environ.get("VLLM_EXL3_PLE_FAST_LANE_SO")
+    if lib_path and os.path.isfile(lib_path):
+        torch.ops.load_library(lib_path)
+        return hasattr(torch.ops._C, "ple_fast_lane_trellis_start")
+    return False
+
 
 def _configure_ple_numa_locality(vllm_config: VllmConfig) -> int | None:
     """Use GPU-local CPUs without imposing a single-node memory hard limit.
@@ -937,7 +946,10 @@ class PleOffloadRunner:
         if set(self._worker_targets) != {0} or len(self._layers) != 1:
             return "requires_one_dp_rank_and_one_ple_layer"
         layer = next(iter(self._layers.values()))
-        if self._fast_lane_fp8_shards(layer) is None:
+        if (
+            self._fast_lane_fp8_shards(layer) is None
+            and self._fast_lane_trellis_shards(layer) is None
+        ):
             reader = getattr(
                 getattr(layer, "ngram_embedding", None), "_cpu_reader", None
             )
@@ -954,6 +966,34 @@ class PleOffloadRunner:
         if any(t.cpu_output_buffer is None for t in targets):
             return "requires_mapped_result_transport"
         return None
+
+    @staticmethod
+    def _fast_lane_trellis_shards(layer):
+        """EXL3 n-gram trellis descriptor when native C++ fast lane is available."""
+        if not getattr(layer, "_ngram_trellis", False) or getattr(layer, "_cascade", False):
+            return None
+        reader = getattr(getattr(layer, "ngram_embedding", None), "_cpu_reader", None)
+        if reader is None or not getattr(reader, "shards", None):
+            return None
+        if not _ensure_trellis_fast_lane_ops():
+            return None
+        if getattr(reader, "out_dtype", None) != torch.float16:
+            return None
+        if int(getattr(reader, "hidden_size", 0)) != 160:
+            return None
+        if not torch.equal(
+            layer.ngram_heads_offsets.detach().cpu().to(torch.int64),
+            reader.head_offsets.detach().cpu().to(torch.int64),
+        ):
+            return None
+        return (
+            [int(s.data_ptr()) for s in reader.shards],
+            int(reader.shard_rows),
+            int(reader.words) * 2,
+            int(reader.num_rows),
+            int(reader.K),
+            reader.head_bias.detach().cpu(),
+        )
 
     @staticmethod
     def _fast_lane_fp8_shards(layer) -> tuple[list[int], int, int, int] | None:
@@ -999,6 +1039,49 @@ class PleOffloadRunner:
         targets = sorted(
             next(iter(self._worker_targets[0].values())), key=lambda t: t.tp_rank
         )
+        trellis = self._fast_lane_trellis_shards(layer)
+        if trellis is not None:
+            shard_ptrs, shard_rows, src_row_bytes, num_rows, K, head_bias = trellis
+            if any(
+                t.cpu_output_buffer.dtype != torch.float16
+                or not t.cpu_output_buffer.is_contiguous()
+                or t.cpu_output_buffer.shape[1] != 16 * 160
+                for t in targets
+            ):
+                logger.info("PLE trellis fast lane skipped: unexpected output buffer layout")
+                return
+            num_threads = int(os.environ.get("VLLM_EXL3_PLE_THREADS", "16"))
+            handle = torch.ops._C.ple_fast_lane_trellis_start(
+                request,
+                max_reqs,
+                max_tokens,
+                shard_ptrs,
+                shard_rows,
+                src_row_bytes,
+                num_rows,
+                K,
+                head_bias,
+                layer.layer_multipliers.tolist(),
+                layer.ngram_heads_vocab_sizes.tolist(),
+                layer.ngram_heads_offsets.tolist(),
+                int(layer.eos_token_id),
+                [t.cpu_output_buffer.data_ptr() for t in targets],  # type: ignore[union-attr]
+                [t.sem.flag_tensor.data_ptr() for t in targets],
+                int(self.vllm_config.kernel_config.ple_row_cache_mib) << 20,
+                50_000,
+                self._clamp_input_ids,
+                *self._native_draft_ring(registrations),
+                num_threads,
+            )
+            self._fast_lane = FastLaneOwner(request, handle, trellis=True)
+            logger.info(
+                "PLE fast lane serving %d TP result buffer(s) natively (EXL3 trellis K=%d x%d shards, %d threads).",
+                len(targets),
+                K,
+                len(shard_ptrs),
+                num_threads,
+            )
+            return
         fp8 = self._fast_lane_fp8_shards(layer)
         if fp8 is not None:
             shard_ptrs, shard_rows, row_bytes, num_rows = fp8

@@ -48,7 +48,7 @@
 namespace {
 
 constexpr int kWarps = 4;      // gemv: warps per block, each a k-slice
-constexpr int kPrefetch = 8;   // gemv: k-tiles whose window words are in flight per warp
+constexpr int kPrefetch = 2;   // gemv: double-buffered k-tiles per warp (halves reg pressure on SM70)
 constexpr int kGlueWarps = 4;  // glue kernels: one warp per 128-chunk
 constexpr int kMaxGridY = 65535;
 // Trellis tensors reach these ops in strip-major order: [.., n/32, k/16, 2 tiles, 16K words]
@@ -219,12 +219,70 @@ __device__ __forceinline__ void tile_mma(float (&d)[8],
 
 // grid (n / 32, S or 2S), block kWarps warps. Slot s multiplies expert eid[s].
 // M = 1: row 0 of the m8n8k4 tile carries the activation.
+// Multi-tile MMA: decode one 16x32 trellis tile ONCE, multiply against up to
+// MTiles x 8 activation rows using vectorized 128-bit loads.
+template <int K, bool kColMajor, int CB, int MTiles>
+__device__ __forceinline__ void tile_mma_mt(
+    float (&d)[MTiles][8], const LaneWords<K, kColMajor>& lw,
+    const Window<K, kColMajor>& win, const half* __restrict__ const (&xr)[MTiles],
+    const bool (&on)[MTiles], int active_tiles) {
+  if constexpr (kColMajor) {
+    uint32_t bb[2][4];
+    decode_run<K, 8, CB>(lw.w[0], lw.w[1], win.o[0], bb[0]);
+    decode_run<K, 8, CB>(lw.w[2], lw.w[3], win.o[1], bb[1]);
+#pragma unroll
+    for (int mt = 0; mt < MTiles; ++mt) {
+      if (mt >= active_tiles) break;
+      const half* xrm = xr[mt];
+      const bool onm = on[mt];
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        uint32_t b0[2] = {bb[h][0], bb[h][1]}, b1[2] = {bb[h][2], bb[h][3]};
+        uint4 xa = onm ? *reinterpret_cast<const uint4*>(xrm + 8 * h)
+                       : make_uint4(0, 0, 0, 0);
+        uint32_t a0[2] = {xa.x, xa.y}, a1[2] = {xa.z, xa.w};
+        mma884(d[mt], a0, b0);
+        mma884(d[mt], a1, b1);
+      }
+    }
+  } else {
+    constexpr int kNW = ((24 * K) >> 5) + 3;
+    const int o0 = win.o[0] & 31;
+    static_assert(LaneWords<K, kColMajor>::kCount == kNW);
+    const uint32_t* w = lw.w;
+    uint32_t b[4][2];
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      constexpr int kStep = 8 * K;
+      const int ml = (kStep * u) >> 5, ol = (kStep * u) & 31;
+      const int ou = o0 + ol;
+      const bool carry = ou >= 32;
+      decode_run<K, 4, CB>(carry ? w[ml + 1] : w[ml],
+                           carry ? w[ml + 2] : w[ml + 1], ou & 31, b[u]);
+    }
+#pragma unroll
+    for (int mt = 0; mt < MTiles; ++mt) {
+      if (mt >= active_tiles) break;
+      const half* xrm = xr[mt];
+      const bool onm = on[mt];
+      uint4 lo = onm ? *reinterpret_cast<const uint4*>(xrm) : make_uint4(0, 0, 0, 0);
+      uint4 hi = onm ? *reinterpret_cast<const uint4*>(xrm + 8) : make_uint4(0, 0, 0, 0);
+      const uint32_t xw[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        uint32_t a[2] = {xw[u], xw[u + 4]};
+        mma884(d[mt], a, b[u]);
+      }
+    }
+  }
+}
+
 template <int K, bool kColMajor, int CB>
 __global__ void __launch_bounds__(kWarps * 32)
     exl3_gemv_kernel(const uint32_t* __restrict__ trellis,
                      const int* __restrict__ eid, const half* __restrict__ x,
                      float* __restrict__ y, int k, int n, int ktiles_per_warp,
-                     int64_t expert_words, int S,
+                     int64_t expert_words, int S, int ktiles_total,
                      const uint32_t* __restrict__ trellis2,
                      const half* __restrict__ x2, float* __restrict__ y2) {
   int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -241,20 +299,19 @@ __global__ void __launch_bounds__(kWarps * 32)
   int nw = 8 * q + (lane >> 4) * 4 + lane % 4;
   int t = nw >> 4, c = nw & 15;
   int row = (lane >> 4) * 4 + lane % 4;
-  int tk0 = warp * ktiles_per_warp;
+  int tk0 = (static_cast<int>(blockIdx.z) * kWarps + warp) * ktiles_per_warp;
   const uint32_t* tr = trellis + static_cast<int64_t>(eid[s]) * expert_words;
   const half* xr = x + static_cast<int64_t>(s) * k;
   constexpr int kTW = 8 * K;
   Window<K, kColMajor> win(t, c);
 
   float d[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-  const int ktiles = ktiles_per_warp * kWarps;
   for (int it0 = 0; it0 < ktiles_per_warp; it0 += kPrefetch) {
     LaneWords<K, kColMajor> lw[kPrefetch];
 #pragma unroll
     for (int p = 0; p < kPrefetch; ++p) {
       if (it0 + p < ktiles_per_warp) {
-        lw[p].load(strip_block(tr, n0, tk0 + it0 + p, ktiles, kTW), win);
+        lw[p].load(strip_block(tr, n0, tk0 + it0 + p, ktiles_total, kTW), win);
       } else {
         lw[p].zero();
       }
@@ -267,8 +324,6 @@ __global__ void __launch_bounds__(kWarps * 32)
     }
   }
 
-  // D fragment: lane L, reg i -> row (L&1) + ((i>>1)&1)*2 + (L>=16 ? 4 : 0),
-  // col ((i>>2)&1)*4 + (L&2) + (i&1)
   __shared__ float red[kWarps][32];
   if (lane < 16 && !(lane & 1)) {
     red[warp][8 * q + (lane & 2)] = d[0];
@@ -281,7 +336,8 @@ __global__ void __launch_bounds__(kWarps * 32)
     float acc = 0.f;
 #pragma unroll
     for (int w = 0; w < kWarps; ++w) acc += red[w][threadIdx.x];
-    y[static_cast<int64_t>(s) * n + n0 + threadIdx.x] = acc;
+    const int64_t out_row = static_cast<int64_t>(blockIdx.z) * S + s;
+    y[out_row * n + n0 + threadIdx.x] = acc;
   }
 }
 
@@ -294,7 +350,8 @@ __global__ void __launch_bounds__(kWarps * 32) exl3_gemv_grouped_kernel(
     const uint32_t* __restrict__ trellis, const int* __restrict__ gexp,
     const int* __restrict__ rows, const half* __restrict__ x,
     float* __restrict__ y, int k, int n, int ktiles_per_warp,
-    int64_t expert_words, int G, const uint32_t* __restrict__ trellis2,
+    int64_t expert_words, int G, int S, int ktiles_total,
+    const uint32_t* __restrict__ trellis2,
     const half* __restrict__ x2, float* __restrict__ y2) {
   int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   int g = blockIdx.y;
@@ -312,20 +369,19 @@ __global__ void __launch_bounds__(kWarps * 32) exl3_gemv_grouped_kernel(
   int t = nw >> 4, c = nw & 15;
   int row = (lane >> 4) * 4 + lane % 4;  // A-operand row held by this lane
   int slot = gr[row];
-  int tk0 = warp * ktiles_per_warp;
+  int tk0 = (static_cast<int>(blockIdx.z) * kWarps + warp) * ktiles_per_warp;
   const uint32_t* tr = trellis + static_cast<int64_t>(gexp[g]) * expert_words;
   const half* xr = x + static_cast<int64_t>(slot < 0 ? 0 : slot) * k;
   constexpr int kTW = 8 * K;
   Window<K, kColMajor> win(t, c);
 
   float d[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-  const int ktiles = ktiles_per_warp * kWarps;
   for (int it0 = 0; it0 < ktiles_per_warp; it0 += kPrefetch) {
     LaneWords<K, kColMajor> lw[kPrefetch];
 #pragma unroll
     for (int p = 0; p < kPrefetch; ++p) {
       if (it0 + p < ktiles_per_warp) {
-        lw[p].load(strip_block(tr, n0, tk0 + it0 + p, ktiles, kTW), win);
+        lw[p].load(strip_block(tr, n0, tk0 + it0 + p, ktiles_total, kTW), win);
       } else {
         lw[p].zero();
       }
@@ -345,6 +401,7 @@ __global__ void __launch_bounds__(kWarps * 32) exl3_gemv_grouped_kernel(
        [8 * q + ((i >> 2) & 1) * 4 + (lane & 2) + (i & 1)] = d[i];
   }
   __syncthreads();
+  const int64_t z_off = static_cast<int64_t>(blockIdx.z) * S;
   for (int e = threadIdx.x; e < 256; e += kWarps * 32) {
     int m = e >> 5, nn = e & 31;
     int so = gr[m];
@@ -352,7 +409,105 @@ __global__ void __launch_bounds__(kWarps * 32) exl3_gemv_grouped_kernel(
     float acc = 0.f;
 #pragma unroll
     for (int w = 0; w < kWarps; ++w) acc += red[w][m][nn];
-    y[static_cast<int64_t>(so) * n + n0 + nn] = acc;
+    y[(z_off + so) * n + n0 + nn] = acc;
+  }
+}
+
+// Multi-tile grouped kernel (prefill / large batch): up to 8 * MTiles slots
+// share one trellis weight load and decode per k-tile (MTiles = 2 -> M=16, 4 -> M=32).
+template <int K, bool kColMajor, int CB, int MTiles>
+__global__ void __launch_bounds__(kWarps * 32) exl3_gemm_grouped_mt_kernel(
+    const uint32_t* __restrict__ trellis, const int* __restrict__ gexp,
+    const int* __restrict__ rows, const half* __restrict__ x,
+    float* __restrict__ y, int k, int n, int ktiles_per_warp,
+    int64_t expert_words, int G, int S, int ktiles_total,
+    const uint32_t* __restrict__ trellis2,
+    const half* __restrict__ x2, float* __restrict__ y2) {
+  constexpr int kM = 8 * MTiles;
+  int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  int g = blockIdx.y;
+  if (g >= G) {
+    g -= G;
+    trellis = trellis2;
+    x = x2;
+    y = y2;
+  }
+  const int* gr = rows + static_cast<int64_t>(g) * kM;
+  if (gr[0] < 0 || gexp[g] < 0) return;
+
+  int active_tiles = 1;
+#pragma unroll
+  for (int mt = 1; mt < MTiles; ++mt) {
+    if (gr[mt * 8] >= 0) active_tiles = mt + 1;
+  }
+
+  int n0 = blockIdx.x * 32;
+  int q = (lane >> 2) & 3;
+  int nw = 8 * q + (lane >> 4) * 4 + lane % 4;
+  int t = nw >> 4, c = nw & 15;
+  int row = (lane >> 4) * 4 + lane % 4;
+  int tk0 = (static_cast<int>(blockIdx.z) * kWarps + warp) * ktiles_per_warp;
+  const uint32_t* tr = trellis + static_cast<int64_t>(gexp[g]) * expert_words;
+  constexpr int kTW = 8 * K;
+  Window<K, kColMajor> win(t, c);
+
+  const half* xr_base[MTiles];
+  bool on[MTiles];
+#pragma unroll
+  for (int mt = 0; mt < MTiles; ++mt) {
+    int slot = (mt < active_tiles) ? gr[mt * 8 + row] : -1;
+    on[mt] = slot >= 0;
+    xr_base[mt] = x + static_cast<int64_t>(slot < 0 ? 0 : slot) * k;
+  }
+
+  float d[MTiles][8];
+#pragma unroll
+  for (int mt = 0; mt < MTiles; ++mt) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) d[mt][i] = 0.f;
+  }
+
+  for (int it0 = 0; it0 < ktiles_per_warp; it0 += kPrefetch) {
+    LaneWords<K, kColMajor> lw[kPrefetch];
+#pragma unroll
+    for (int p = 0; p < kPrefetch; ++p) {
+      if (it0 + p < ktiles_per_warp) {
+        lw[p].load(strip_block(tr, n0, tk0 + it0 + p, ktiles_total, kTW), win);
+      } else {
+        lw[p].zero();
+      }
+    }
+#pragma unroll
+    for (int p = 0; p < kPrefetch; ++p) {
+      if (it0 + p >= ktiles_per_warp) break;
+      int tk = tk0 + it0 + p;
+      const half* xr_step[MTiles];
+#pragma unroll
+      for (int mt = 0; mt < MTiles; ++mt) xr_step[mt] = xr_base[mt] + tk * 16;
+      tile_mma_mt<K, kColMajor, CB, MTiles>(d, lw[p], win, xr_step, on, active_tiles);
+    }
+  }
+
+  // Reduce one 8-row subtile at a time to keep shared memory at 4 KB.
+  __shared__ float red[kWarps][8][32];
+  const int64_t z_off = static_cast<int64_t>(blockIdx.z) * S;
+  for (int mt = 0; mt < active_tiles; ++mt) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      red[warp][(lane & 1) + ((i >> 1) & 1) * 2 + (lane >= 16 ? 4 : 0)]
+         [8 * q + ((i >> 2) & 1) * 4 + (lane & 2) + (i & 1)] = d[mt][i];
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < 256; e += kWarps * 32) {
+      int m = e >> 5, nn = e & 31;
+      int so = gr[mt * 8 + m];
+      if (so < 0) continue;
+      float acc = 0.f;
+#pragma unroll
+      for (int w = 0; w < kWarps; ++w) acc += red[w][m][nn];
+      y[(z_off + so) * n + n0 + nn] = acc;
+    }
+    if (mt + 1 < active_tiles) __syncthreads();
   }
 }
 
@@ -715,19 +870,32 @@ std::tuple<int, int, int> trellis_dims(const torch::Tensor& trellis,
 }
 
 template <bool kColMajor, int CB>
-void launch_gemv(bool grouped, int K, dim3 grid, cudaStream_t stream,
+void launch_gemv(int group_m, int K, dim3 grid, cudaStream_t stream,
                  const uint32_t* tr, const int* ids, const int* rows,
                  const half* x, float* y, int k, int n, int64_t ew, int count,
-                 const uint32_t* tr2, const half* x2, float* y2) {
-  const int kt = k / 16 / kWarps;
-#define EXL3_LAUNCH(KK)                                                  \
-  if (grouped) {                                                         \
-    exl3_gemv_grouped_kernel<KK, kColMajor, CB>                          \
-        <<<grid, kWarps * 32, 0, stream>>>(tr, ids, rows, x, y, k, n, kt, \
-                                           ew, count, tr2, x2, y2);      \
-  } else {                                                               \
-    exl3_gemv_kernel<KK, kColMajor, CB><<<grid, kWarps * 32, 0, stream>>>( \
-        tr, ids, x, y, k, n, kt, ew, count, tr2, x2, y2);                \
+                 int S, int ksplit, const uint32_t* tr2, const half* x2,
+                 float* y2) {
+  const int ktiles_total = k / 16;
+  const int kt = ktiles_total / (kWarps * ksplit);
+#define EXL3_LAUNCH(KK)                                                       \
+  if (group_m == 32) {                                                        \
+    exl3_gemm_grouped_mt_kernel<KK, kColMajor, CB, 4>                         \
+        <<<grid, kWarps * 32, 0, stream>>>(tr, ids, rows, x, y, k, n, kt, ew, \
+                                           count, S, ktiles_total, tr2, x2,   \
+                                           y2);                               \
+  } else if (group_m == 16) {                                                 \
+    exl3_gemm_grouped_mt_kernel<KK, kColMajor, CB, 2>                         \
+        <<<grid, kWarps * 32, 0, stream>>>(tr, ids, rows, x, y, k, n, kt, ew, \
+                                           count, S, ktiles_total, tr2, x2,   \
+                                           y2);                               \
+  } else if (group_m == 8) {                                                  \
+    exl3_gemv_grouped_kernel<KK, kColMajor, CB>                               \
+        <<<grid, kWarps * 32, 0, stream>>>(tr, ids, rows, x, y, k, n, kt, ew, \
+                                           count, S, ktiles_total, tr2, x2,   \
+                                           y2);                               \
+  } else {                                                                    \
+    exl3_gemv_kernel<KK, kColMajor, CB><<<grid, kWarps * 32, 0, stream>>>(    \
+        tr, ids, x, y, k, n, kt, ew, count, ktiles_total, tr2, x2, y2);       \
   }
   if (K == 2) {
     EXL3_LAUNCH(2)
@@ -736,8 +904,6 @@ void launch_gemv(bool grouped, int K, dim3 grid, cudaStream_t stream,
   } else if (K == 4) {
     EXL3_LAUNCH(4)
   } else {
-    // K = 5: four positions of a run span 16 + 3 * 5 = 31 bits, which still fit
-    // the 64-bit window at any offset < 32; colmajor's 8-position runs do not.
     if constexpr (!kColMajor) {
       EXL3_LAUNCH(5)
     }
@@ -815,68 +981,89 @@ void exl3_moe_gemv_out(torch::Tensor y, std::optional<torch::Tensor> y2,
                        torch::Tensor expert_ids,
                        std::optional<torch::Tensor> group_rows, bool colmajor,
                        int64_t codebook) {
-  TORCH_CHECK(codebook == kCodebookMcg || codebook == kCodebookMul1,
-              "EXL3 MoE: codebook must be 0 (mcg) or 1 (mul1)");
-  check_cuda(x, "x", at::kHalf, 2, x);
   check_cuda(y, "y", at::kFloat, 2, x);
+  check_cuda(x, "x", at::kHalf, 2, x);
   check_cuda(expert_ids, "expert_ids", at::kInt, 1, x);
-  auto [k, n, K] = trellis_dims(trellis, x);
-  TORCH_CHECK(!(colmajor && K == 5), "EXL3 MoE: K = 5 needs the sm80 tile order");
-  TORCH_CHECK(x.size(1) == k && y.size(1) == n && y.size(0) >= x.size(0),
-              "gemv: shape mismatch");
-  const bool fused = y2.has_value();
-  TORCH_CHECK(fused == x2.has_value() && fused == trellis2.has_value(),
-              "y2, x2 and trellis2 go together");
+  const auto [k, n, K] = trellis_dims(trellis, x);
+  TORCH_CHECK(codebook == kCodebookMcg || codebook == kCodebookMul1,
+              "EXL3 MoE: unsupported codebook id ", codebook);
+  TORCH_CHECK(!(K == 5 && colmajor), "EXL3 MoE: K=5 requires sm80 tile order");
+  const int S = static_cast<int>(x.size(0));
+  TORCH_CHECK(x.size(1) == k && y.size(1) == n, "gemv: x/y shape mismatch");
+  TORCH_CHECK(S == 0 || (y.size(0) >= S && y.size(0) % S == 0),
+              "gemv: y rows must be ksplit * S");
+  const int ksplit = S > 0 ? static_cast<int>(y.size(0) / S) : 1;
+  TORCH_CHECK((k / 16) % (kWarps * ksplit) == 0,
+              "EXL3 MoE: k/16 must be divisible by kWarps * ksplit");
+
+  const bool fused = trellis2.has_value();
+  TORCH_CHECK(fused == x2.has_value() && fused == y2.has_value(),
+              "gemv: trellis2, x2 and y2 must be provided together");
   if (fused) {
     check_cuda(*y2, "y2", at::kFloat, 2, x);
     check_cuda(*x2, "x2", at::kHalf, 2, x);
-    auto [k2, n2, K2] = trellis_dims(*trellis2, x);
-    TORCH_CHECK(k2 == k && n2 == n && K2 == K &&
-                    trellis2->size(0) == trellis.size(0) &&
+    check_cuda(*trellis2, "trellis2", at::kShort, 4, x);
+    TORCH_CHECK(trellis2->sizes() == trellis.sizes() &&
                     x2->sizes() == x.sizes() && y2->sizes() == y.sizes(),
-                "gemv: the fused projections must have the same shapes");
+                "gemv: fused projection shapes must match");
   }
-  const bool grouped = group_rows.has_value();
-  int count = static_cast<int>(expert_ids.size(0));
-  if (grouped) {
+  const int count = static_cast<int>(expert_ids.size(0));
+  int group_m = 0;
+  const int* rows_ptr = nullptr;
+  if (group_rows.has_value()) {
     check_cuda(*group_rows, "group_rows", at::kInt, 2, x);
-    TORCH_CHECK(group_rows->size(0) == count && group_rows->size(1) == 8,
-                "group_rows must be [G, 8]");
+    group_m = static_cast<int>(group_rows->size(1));
+    TORCH_CHECK(group_m == 8 || group_m == 16 || group_m == 32,
+                "gemv: group_rows width must be 8, 16, or 32");
+    TORCH_CHECK(group_rows->size(0) == count, "gemv: group_rows count mismatch");
+    rows_ptr = group_rows->data_ptr<int>();
   } else {
-    TORCH_CHECK(count <= x.size(0), "expert_ids longer than x");
+    TORCH_CHECK(count == S, "gemv: ungrouped expert_ids must match S");
   }
-  if (count == 0) return;
-  TORCH_CHECK((fused ? 2 : 1) * count <= kMaxGridY,
-              "EXL3 MoE: too many slots per launch");
-  const int64_t ew = trellis[0].numel() / 2;  // u32 words per expert
+  if (count == 0 || S == 0) return;
+  const int grid_y = fused ? count * 2 : count;
+  TORCH_CHECK(grid_y <= kMaxGridY, "EXL3 MoE: too many slots per launch");
+
+  const int64_t ew = trellis.stride(0) / 2;  // int16 -> uint32 words
+  const uint32_t* tr = reinterpret_cast<const uint32_t*>(trellis.data_ptr<int16_t>());
+  const uint32_t* tr2 =
+      fused ? reinterpret_cast<const uint32_t*>(trellis2->data_ptr<int16_t>()) : nullptr;
+  const half* xp = reinterpret_cast<const half*>(x.data_ptr<at::Half>());
+  const half* xp2 = fused ? reinterpret_cast<const half*>(x2->data_ptr<at::Half>()) : nullptr;
+  float* yp = y.data_ptr<float>();
+  float* yp2 = fused ? y2->data_ptr<float>() : nullptr;
+
   const at::cuda::OptionalCUDAGuard guard(x.device());
   auto stream = at::cuda::getCurrentCUDAStream();
-  dim3 grid(n / 32, (fused ? 2 : 1) * count);
-  auto tr = reinterpret_cast<const uint32_t*>(trellis.data_ptr<int16_t>());
-  auto tr2 =
-      fused ? reinterpret_cast<const uint32_t*>(trellis2->data_ptr<int16_t>())
-            : nullptr;
-  auto xp = reinterpret_cast<const half*>(x.data_ptr<at::Half>());
-  auto x2p =
-      fused ? reinterpret_cast<const half*>(x2->data_ptr<at::Half>()) : nullptr;
-  float* y2p = fused ? y2->data_ptr<float>() : nullptr;
-  const int* rows = grouped ? group_rows->data_ptr<int>() : nullptr;
-  const int cb = static_cast<int>(codebook);
+  dim3 grid(n / 32, grid_y, ksplit);
   if (colmajor) {
-    launch_gemv_cb<true>(cb, grouped, K, grid, stream, tr,
-                         expert_ids.data_ptr<int>(), rows, xp,
-                         y.data_ptr<float>(), k, n, ew, count, tr2, x2p, y2p);
+    if (codebook == kCodebookMul1) {
+      launch_gemv<true, kCodebookMul1>(group_m, K, grid, stream, tr,
+                                       expert_ids.data_ptr<int>(), rows_ptr, xp,
+                                       yp, k, n, ew, count, S, ksplit, tr2, xp2,
+                                       yp2);
+    } else {
+      launch_gemv<true, kCodebookMcg>(group_m, K, grid, stream, tr,
+                                      expert_ids.data_ptr<int>(), rows_ptr, xp,
+                                      yp, k, n, ew, count, S, ksplit, tr2, xp2,
+                                      yp2);
+    }
   } else {
-    launch_gemv_cb<false>(cb, grouped, K, grid, stream, tr,
-                          expert_ids.data_ptr<int>(), rows, xp,
-                          y.data_ptr<float>(), k, n, ew, count, tr2, x2p, y2p);
+    if (codebook == kCodebookMul1) {
+      launch_gemv<false, kCodebookMul1>(group_m, K, grid, stream, tr,
+                                        expert_ids.data_ptr<int>(), rows_ptr,
+                                        xp, yp, k, n, ew, count, S, ksplit, tr2,
+                                        xp2, yp2);
+    } else {
+      launch_gemv<false, kCodebookMcg>(group_m, K, grid, stream, tr,
+                                       expert_ids.data_ptr<int>(), rows_ptr, xp,
+                                       yp, k, n, ew, count, S, ksplit, tr2, xp2,
+                                       yp2);
+    }
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// Mixed-K variant of exl3_moe_gemv_out: trellis (and trellis2) are flat int16
-// buffers holding every expert's strip-major trellis; expert e starts at u32
-// word offsets[e] and has kbits[e] (2..5) bits per weight. n = out_features.
 void exl3_moe_gemv_mixed_out(torch::Tensor y, std::optional<torch::Tensor> y2,
                              torch::Tensor x, std::optional<torch::Tensor> x2,
                              torch::Tensor trellis,
@@ -1028,60 +1215,109 @@ void exl3_moe_post_out(torch::Tensor out, torch::Tensor yd,
 }
 
 
-// Fused CUDA-graph-safe slot grouping by local expert id (skips -1 slots).
-// Writes gexp[G] (-1 for unused groups) and rows[G, 8] (-1 for empty lanes).
-__global__ void exl3_group_slots_kernel(const int* __restrict__ eid, int S,
-                                        int E, int G, int* __restrict__ gexp,
-                                        int* __restrict__ rows) {
+// Deterministic CUDA-graph-safe slot grouping by local expert id (skips -1).
+// Preserves strictly ascending slot order within every expert group (zero
+// atomicAdd order nondeterminism) and supports M = 8, 16, or 32 rows/group.
+__global__ void exl3_group_slots_det_kernel(const int* __restrict__ eid, int S,
+                                            int E, int G, int M,
+                                            int* __restrict__ gexp,
+                                            int* __restrict__ rows) {
+  // 32 parallel slices over S; uint16_t scount[32 * E] fits in 8 KB for E=128.
+  constexpr int kSlices = 32;
   extern __shared__ int smem[];
-  int* counts = smem;            // [E]
-  int* gbase = smem + E;         // [E]
-  int* cursor = smem + 2 * E;    // [E]
+  int* counts = smem;                                       // [E]
+  int* gbase = smem + E;                                    // [E]
+  uint16_t* scount = reinterpret_cast<uint16_t*>(gbase + E); // [kSlices * E]
 
-  for (int e = threadIdx.x; e < E; e += blockDim.x) {
-    counts[e] = 0;
-    cursor[e] = 0;
-  }
-  for (int g = threadIdx.x; g < G; g += blockDim.x) {
-    gexp[g] = -1;
-  }
-  for (int i = threadIdx.x; i < G * 8; i += blockDim.x) {
-    rows[i] = -1;
+  for (int g = threadIdx.x; g < G; g += blockDim.x) gexp[g] = -1;
+  for (int i = threadIdx.x; i < G * M; i += blockDim.x) rows[i] = -1;
+  for (int e = threadIdx.x; e < E; e += blockDim.x) counts[e] = 0;
+
+  const bool fast_sliced = (E <= 256 && S <= 65535);
+  if (fast_sliced) {
+    for (int i = threadIdx.x; i < kSlices * E; i += blockDim.x) scount[i] = 0;
   }
   __syncthreads();
 
-  for (int s = threadIdx.x; s < S; s += blockDim.x) {
-    int e = eid[s];
-    if (e >= 0 && e < E) {
-      atomicAdd(&counts[e], 1);
+  if (fast_sliced) {
+    const int chunk = (S + kSlices - 1) / kSlices;
+    if (threadIdx.x < kSlices) {
+      const int tid = threadIdx.x;
+      const int s0 = tid * chunk;
+      const int s1 = min(S, s0 + chunk);
+      uint16_t* my = scount + tid * E;
+      for (int s = s0; s < s1; ++s) {
+        int e = eid[s];
+        if (e >= 0 && e < E) my[e] += 1;
+      }
     }
-  }
-  __syncthreads();
+    __syncthreads();
 
-  if (threadIdx.x == 0) {
-    int acc = 0;
-    for (int e = 0; e < E; ++e) {
-      gbase[e] = acc;
-      acc += (counts[e] + 7) >> 3;
+    // Exclusive prefix sum across slices for each expert -> deterministic offsets
+    for (int e = threadIdx.x; e < E; e += blockDim.x) {
+      int sum = 0;
+      for (int t = 0; t < kSlices; ++t) {
+        int c = scount[t * E + e];
+        scount[t * E + e] = static_cast<uint16_t>(sum);
+        sum += c;
+      }
+      counts[e] = sum;
     }
-  }
-  __syncthreads();
+    __syncthreads();
 
-  for (int e = threadIdx.x; e < E; e += blockDim.x) {
-    int ng = (counts[e] + 7) >> 3;
-    int b = gbase[e];
-    for (int k = 0; k < ng; ++k) {
-      gexp[b + k] = e;
+    if (threadIdx.x == 0) {
+      int acc = 0;
+      for (int e = 0; e < E; ++e) {
+        gbase[e] = acc;
+        acc += (counts[e] + M - 1) / M;
+      }
     }
-  }
-  __syncthreads();
+    __syncthreads();
 
-  for (int s = threadIdx.x; s < S; s += blockDim.x) {
-    int e = eid[s];
-    if (e >= 0 && e < E) {
-      int pos = atomicAdd(&cursor[e], 1);
-      int g = gbase[e] + (pos >> 3);
-      rows[g * 8 + (pos & 7)] = s;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) {
+      int ng = (counts[e] + M - 1) / M;
+      int b = gbase[e];
+      for (int k = 0; k < ng; ++k) gexp[b + k] = e;
+    }
+    __syncthreads();
+
+    if (threadIdx.x < kSlices) {
+      const int tid = threadIdx.x;
+      const int s0 = tid * chunk;
+      const int s1 = min(S, s0 + chunk);
+      uint16_t* my = scount + tid * E;
+      for (int s = s0; s < s1; ++s) {
+        int e = eid[s];
+        if (e >= 0 && e < E) {
+          int pos = my[e]++;
+          int g = gbase[e] + pos / M;
+          rows[g * M + (pos % M)] = s;
+        }
+      }
+    }
+  } else {
+    // Fallback for E > 256 or huge S: single-thread deterministic scan
+    if (threadIdx.x == 0) {
+      for (int s = 0; s < S; ++s) {
+        int e = eid[s];
+        if (e >= 0 && e < E) counts[e] += 1;
+      }
+      int acc = 0;
+      for (int e = 0; e < E; ++e) {
+        gbase[e] = acc;
+        int ng = (counts[e] + M - 1) / M;
+        for (int k = 0; k < ng; ++k) gexp[acc + k] = e;
+        acc += ng;
+        counts[e] = 0;
+      }
+      for (int s = 0; s < S; ++s) {
+        int e = eid[s];
+        if (e >= 0 && e < E) {
+          int pos = counts[e]++;
+          int g = gbase[e] + pos / M;
+          rows[g * M + (pos % M)] = s;
+        }
+      }
     }
   }
 }
@@ -1094,17 +1330,22 @@ void exl3_moe_group_out(torch::Tensor gexp, torch::Tensor rows,
   const int S = static_cast<int>(topk_ids.size(0));
   const int E = static_cast<int>(num_experts);
   const int G = static_cast<int>(gexp.size(0));
+  const int M = static_cast<int>(rows.size(1));
   TORCH_CHECK(E > 0 && E <= 1024, "exl3_moe_group_out: num_experts out of range");
-  TORCH_CHECK(rows.size(0) == G && rows.size(1) == 8,
-              "exl3_moe_group_out: rows shape mismatch");
-  TORCH_CHECK(G >= S / 8 + std::min(E, S),
+  TORCH_CHECK(M == 8 || M == 16 || M == 32,
+              "exl3_moe_group_out: group width must be 8, 16, or 32");
+  TORCH_CHECK(rows.size(0) == G, "exl3_moe_group_out: rows shape mismatch");
+  TORCH_CHECK(G >= S / M + std::min(E, S),
               "exl3_moe_group_out: gexp buffer too small");
   if (G == 0) return;
   const at::cuda::OptionalCUDAGuard guard(topk_ids.device());
   auto stream = at::cuda::getCurrentCUDAStream();
-  size_t smem_bytes = static_cast<size_t>(3 * E) * sizeof(int);
-  exl3_group_slots_kernel<<<1, 256, smem_bytes, stream>>>(
-      topk_ids.data_ptr<int>(), S, E, G, gexp.data_ptr<int>(),
+  size_t smem_bytes = static_cast<size_t>(2 * E) * sizeof(int);
+  if (E <= 256 && S <= 65535) {
+    smem_bytes += static_cast<size_t>(32 * E) * sizeof(uint16_t);
+  }
+  exl3_group_slots_det_kernel<<<1, 256, smem_bytes, stream>>>(
+      topk_ids.data_ptr<int>(), S, E, G, M, gexp.data_ptr<int>(),
       rows.data_ptr<int>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

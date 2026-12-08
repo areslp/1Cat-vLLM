@@ -242,6 +242,26 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   ops.impl("ple_fast_lane_stats", &ple_fast_lane_stats);
   ops.def("ple_fast_lane_stop(int handle) -> ()");
   ops.impl("ple_fast_lane_stop", &ple_fast_lane_stop);
+  ops.def(
+      "ple_fast_lane_trellis_start(Tensor request, int max_reqs, "
+      "int max_tokens, int[] shard_ptrs, int shard_rows, int src_row_bytes, "
+      "int num_rows, int K, Tensor head_bias, int[] multipliers, int[] sizes, "
+      "int[] offsets, int eos, int[] result_ptrs, int[] flag_ptrs, "
+      "int cache_bytes, int idle_spin_us, bool clamp_tokens, "
+      "Tensor? draft_ring, int ring_reqs, int ring_spec, "
+      "int num_threads=16) -> int");
+  ops.impl("ple_fast_lane_trellis_start", torch::kCPU,
+           &ple_fast_lane_trellis_start);
+  ops.def("ple_fast_lane_trellis_stats(int handle) -> Tensor");
+  ops.impl("ple_fast_lane_trellis_stats", &ple_fast_lane_trellis_stats);
+  ops.def("ple_fast_lane_trellis_stop(int handle) -> ()");
+  ops.impl("ple_fast_lane_trellis_stop", &ple_fast_lane_trellis_stop);
+  ops.def(
+      "exl3_ngram_trellis_decode_rows_cpu(int[] shard_ptrs, int shard_rows, "
+      "int src_row_bytes, int num_rows, int K, Tensor head_bias, "
+      "Tensor head_offsets, Tensor row_ids, int num_threads=16) -> Tensor");
+  ops.impl("exl3_ngram_trellis_decode_rows_cpu", torch::kCPU,
+           &exl3_ngram_trellis_decode_rows_cpu);
   // GGUF -> dense_mv (dmv13) decode+pack on the host (startup weight prep).
   ops.def(
       "gguf_dmv13_decode_pack(Tensor raw, int gtype, int num_threads) -> "

@@ -1286,7 +1286,10 @@ class KernelConfig:
                 and getattr(draft, "dtype", None) == torch.float16
                 and getattr(spec, "mtp_expert_quantization", None) is None
                 and not self.sm70_mtp_lossless_storage
-                and not getattr(parallel, "enable_expert_parallel", False)
+                and (
+                    not getattr(parallel, "enable_expert_parallel", False)
+                    or getattr(cfg.model_config, "quantization", None) == "exl3"
+                )
                 and int(getattr(parallel, "data_parallel_size", 1) or 1) == 1
                 and hidden_size > 0
                 and hidden_size % 32 == 0

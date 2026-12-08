@@ -12,6 +12,8 @@ workers hold a placeholder, as for the packed GGUF table.
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import torch
 from torch import nn
@@ -69,6 +71,25 @@ class NgramTrellisRowReader:
         rows = torch.from_numpy(np.ascontiguousarray(ids, dtype=np.int64)).reshape(-1)
         if rows.numel() == 0:
             return torch.empty((0, NGRAM_ROW_DIM), dtype=self.out_dtype)
+        if self.out_dtype == torch.float16:
+            if not hasattr(torch.ops._C, "exl3_ngram_trellis_decode_rows_cpu"):
+                lib_path = os.environ.get("VLLM_EXL3_PLE_FAST_LANE_SO")
+                if lib_path and os.path.isfile(lib_path):
+                    torch.ops.load_library(lib_path)
+            if hasattr(torch.ops._C, "exl3_ngram_trellis_decode_rows_cpu"):
+                if not hasattr(self, "_shard_ptrs"):
+                    self._shard_ptrs = [int(s.data_ptr()) for s in self.shards]
+                return torch.ops._C.exl3_ngram_trellis_decode_rows_cpu(
+                    self._shard_ptrs,
+                    self.shard_rows,
+                    self.words * 2,
+                    self.num_rows,
+                    self.K,
+                    self.head_bias,
+                    self.head_offsets,
+                    rows,
+                    int(os.environ.get("VLLM_EXL3_PLE_THREADS", "16")),
+                )
         rmin, rmax = int(rows.min()), int(rows.max())
         if rmin < 0 or rmax >= self.num_rows:
             raise ValueError(

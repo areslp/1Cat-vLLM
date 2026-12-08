@@ -1841,24 +1841,29 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     slot_slice = slot_slice.contiguous()
                 state = self.host_kv
                 if num_tokens > 0:
-                    torch.ops.vllm_sm70_qsa_device.prep_write(
-                        raw_qkv,
-                        pos_slice,
-                        self.rotary_emb.cos_sin_cache,
-                        self.q_norm.weight,
-                        self.k_norm.weight,
-                        self.q_norm.variance_epsilon,
-                        prepared_q,
-                        prepared_k,
-                        slot_slice,
-                        state.history,
-                        state.scales,
-                        state.tags,
-                        state.page_slots,
-                        state.hot_values,
-                        state.hot_scales if state.hot_fp8 else None,
-                        state.epoch,
-                    )
+                    # SM70 fused prep_write kernel supports up to 64 rows per launch;
+                    # chunk larger decode graphs (e.g., max_num_seqs=16 with MTP5)
+                    # into 64-row slices with zero overhead for M <= 64.
+                    for off in range(0, num_tokens, 64):
+                        end = min(off + 64, num_tokens)
+                        torch.ops.vllm_sm70_qsa_device.prep_write(
+                            raw_qkv[off:end],
+                            pos_slice[off:end],
+                            self.rotary_emb.cos_sin_cache,
+                            self.q_norm.weight,
+                            self.k_norm.weight,
+                            self.q_norm.variance_epsilon,
+                            prepared_q[off:end],
+                            prepared_k[off:end],
+                            slot_slice[off:end],
+                            state.history,
+                            state.scales,
+                            state.tags,
+                            state.page_slots,
+                            state.hot_values,
+                            state.hot_scales if state.hot_fp8 else None,
+                            state.epoch,
+                        )
                 prepared_v = raw_qkv[
                     :,
                     self.q_size * 2 + self.kv_size : self.q_size * 2 + 2 * self.kv_size,

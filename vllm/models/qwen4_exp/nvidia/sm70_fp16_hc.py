@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+
 import torch
 from torch import nn
 
@@ -888,6 +890,7 @@ def enable_qwen38_sm70_fp16_fused_hc(
         skip_exl3_dup_hc = (
             getattr(config.model_config, "quantization", None) == "exl3"
             and getattr(config.kernel_config, "hc_weight_storage", None) != "sharded"
+            and os.environ.get("VLLM_EXL3_ENABLE_HC_BATCH_PACK", "0") != "1"
         )
         if tp4 and not skip_exl3_dup_hc and (
             concurrent_batch
