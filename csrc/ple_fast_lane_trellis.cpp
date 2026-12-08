@@ -7,6 +7,8 @@
 #include <torch/all.h>
 #include <torch/library.h>
 
+#include "ple_mini_pool.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -69,11 +71,8 @@ enum Error : int64_t {
   kOverflow = 3,
 };
 
-inline void cpu_relax() {
-#if defined(__x86_64__) || defined(__i386__)
-  _mm_pause();
-#endif
-}
+using vllm::ple::cpu_relax;
+using vllm::ple::MiniPool;
 
 inline int64_t now_ns() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -218,104 +217,6 @@ inline void decode_trellis_row(const uint8_t* __restrict__ src, int K,
     decode_trellis_row_generic(src, K, cb, bias, dst);
   }
 }
-
-// Persistent lightweight fork-join thread pool with brief spin before sleep.
-class MiniPool {
- public:
-  explicit MiniPool(int num_threads)
-      : num_threads_(std::max(1, num_threads)) {
-    workers_.reserve(num_threads_ - 1);
-    for (int t = 1; t < num_threads_; ++t) {
-      workers_.emplace_back([this, t] { worker_loop(t); });
-    }
-  }
-
-  ~MiniPool() {
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      stop_ = true;
-      epoch_.fetch_add(1, std::memory_order_release);
-    }
-    cv_.notify_all();
-    for (auto& w : workers_) {
-      if (w.joinable()) w.join();
-    }
-  }
-
-  int size() const { return num_threads_; }
-
-  template <typename Fn>
-  void parallel_for(int64_t total, int active_threads, Fn&& fn) {
-    int nt = std::min<int>(active_threads, num_threads_);
-    if (nt <= 1 || total <= 1) {
-      fn(0, total);
-      return;
-    }
-    int64_t chunk = (total + nt - 1) / nt;
-    nt = static_cast<int>((total + chunk - 1) / chunk);
-    if (nt <= 1) {
-      fn(0, total);
-      return;
-    }
-    task_fn_ = [&](int tid) {
-      int64_t begin = static_cast<int64_t>(tid) * chunk;
-      int64_t end = std::min(total, begin + chunk);
-      if (begin < end) fn(begin, end);
-    };
-    active_workers_.store(nt - 1, std::memory_order_relaxed);
-    remaining_.store(nt - 1, std::memory_order_relaxed);
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      epoch_.fetch_add(1, std::memory_order_release);
-    }
-    cv_.notify_all();
-    // Main thread runs shard 0
-    task_fn_(0);
-    while (remaining_.load(std::memory_order_acquire) != 0) {
-      cpu_relax();
-    }
-  }
-
- private:
-  void worker_loop(int tid) {
-    uint64_t seen = 0;
-    while (true) {
-      // Brief spin for low-latency consecutive decode steps
-      uint64_t cur = epoch_.load(std::memory_order_acquire);
-      if (cur == seen) {
-        int spins = 0;
-        while ((cur = epoch_.load(std::memory_order_acquire)) == seen &&
-               spins < 4000) {
-          cpu_relax();
-          ++spins;
-        }
-      }
-      if (cur == seen) {
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [&] {
-          return stop_ || epoch_.load(std::memory_order_acquire) != seen;
-        });
-        cur = epoch_.load(std::memory_order_acquire);
-      }
-      if (stop_) return;
-      seen = cur;
-      if (tid <= active_workers_.load(std::memory_order_relaxed)) {
-        task_fn_(tid);
-        remaining_.fetch_sub(1, std::memory_order_release);
-      }
-    }
-  }
-
-  int num_threads_;
-  std::vector<std::thread> workers_;
-  std::mutex mu_;
-  std::condition_variable cv_;
-  std::atomic<uint64_t> epoch_{0};
-  std::atomic<int> active_workers_{0};
-  std::atomic<int> remaining_{0};
-  bool stop_ = false;
-  std::function<void(int)> task_fn_;
-};
 
 class DecodedRowCache {
  public:
