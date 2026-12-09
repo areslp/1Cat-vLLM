@@ -164,3 +164,120 @@ def test_host_reduce4_matches_fp32_and_graph():
     failures = ctx.Queue()
     mp.spawn(_worker4, args=(port, failures), nprocs=4, join=True)
     assert failures.empty()
+
+
+def _worker_cross_node_fallback(
+    rank: int, world_size: int, port: int, mode: str, failures
+) -> None:
+    from multiprocessing import shared_memory
+    from unittest.mock import patch
+
+    import vllm.distributed.device_communicators.host_reduce as hr_mod
+
+    os.environ["NCCL_P2P_DISABLE"] = "1"
+    os.environ["VLLM_HOST_REDUCE_TP4"] = "1"
+    init = f"tcp://127.0.0.1:{port}"
+    dist.init_process_group("gloo", init_method=init, rank=rank, world_size=world_size)
+    device = torch.device("cuda", 0)
+    open_called = []
+
+    def _forbid_open(self) -> None:
+        open_called.append(True)
+        raise AssertionError("_open must not be called across nodes")
+
+    orig_shm = shared_memory.SharedMemory
+
+    def _remote_shm(*args, **kwargs):
+        # Simulate ranks on another host that cannot open rank 0's /dev/shm probe.
+        if not kwargs.get("create", False):
+            raise FileNotFoundError("simulated remote node without shared /dev/shm")
+        return orig_shm(*args, **kwargs)
+
+    patches = [
+        patch.object(hr_mod.HostReduceCommunicator, "_open", _forbid_open),
+        patch.object(hr_mod.current_platform, "is_cuda", return_value=True),
+    ]
+    if mode == "mock_same_node":
+        same_node_vec = [True, True, False, False][:world_size]
+        if world_size == 2:
+            same_node_vec = [True, False]
+        patches.append(
+            patch.object(hr_mod, "in_the_same_node_as", return_value=same_node_vec)
+        )
+    elif mode == "real_shm_probe":
+        remote_ranks = {1} if world_size == 2 else {2, 3}
+        if rank in remote_ranks:
+            patches.append(
+                patch.object(shared_memory, "SharedMemory", side_effect=_remote_shm)
+            )
+    else:
+        raise ValueError(f"unknown mode: {mode}")
+
+    # Ensure operator presence check passes even in CPU-only environments so the
+    # same-node shared-memory gate is definitely exercised.
+    req_ops = hr_mod._OPS_2 if world_size == 2 else hr_mod._OPS_4
+    missing_ops = [op for op in req_ops if not hasattr(torch.ops._C, op)]
+    for op in missing_ops:
+        patches.append(patch.object(torch.ops._C, op, object(), create=True))
+
+    comm = None
+    try:
+        import contextlib
+
+        with contextlib.ExitStack() as stack:
+            for p in patches:
+                stack.enter_context(p)
+            comm = HostReduceCommunicator(dist.group.WORLD, device, "tp:0")
+
+        assert not open_called, f"rank {rank}: _open was called"
+        assert comm.handle is None, f"rank {rank}: unexpected handle {comm.handle}"
+        assert comm.status["enabled"] is False, comm.status
+        assert comm.status["reason"] == "not_in_the_same_node", comm.status
+
+        # Verify all ranks reached the exact same fallback decision.
+        gathered_status: list[tuple[bool, str | None]] = [
+            (False, None)
+        ] * world_size
+        dist.all_gather_object(
+            gathered_status, (comm.status["enabled"], comm.status["reason"])
+        )
+        assert gathered_status == [(False, "not_in_the_same_node")] * world_size, (
+            gathered_status
+        )
+
+        dummy = torch.ones(2560, dtype=torch.float16)
+        assert comm.rejection_reason(dummy) == "not_in_the_same_node"
+        assert comm.all_reduce(dummy) is None
+        assert comm.all_reduce_sum2(dummy, dummy) is None
+    except Exception as exc:  # noqa: BLE001
+        failures.put(f"rank {rank} (ws={world_size}, mode={mode}): {exc!r}")
+        raise
+    finally:
+        if comm is not None:
+            comm.close()
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    ("world_size", "mode"),
+    [
+        (4, "mock_same_node"),
+        (4, "real_shm_probe"),
+        (2, "real_shm_probe"),
+    ],
+)
+def test_host_reduce_cross_node_fallback(world_size: int, mode: str):
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    ctx = mp.get_context("spawn")
+    failures = ctx.Queue()
+    mp.spawn(
+        _worker_cross_node_fallback,
+        args=(world_size, port, mode, failures),
+        nprocs=world_size,
+        join=True,
+    )
+    assert failures.empty(), failures.get()

@@ -4,9 +4,18 @@
 // Two-rank and four-rank FP16 all-reduce through pinned host memory, for GPU
 // groups without peer access (PCIe boxes with P2P disabled, KVM guests,
 // mismatched boards).
+// NCCL's LL protocol costs tens of microseconds for the small decode
+// all-reduces there, and the custom all-reduce needs P2P/IPC. One kernel does
+// the whole exchange: each block writes its chunk to a host slot, fences,
+// raises a per-block flag, spins on peer flags, then reads peer chunks
+// straight from host memory and reduces them. No CPU work and no stream
+// synchronization, so it can be captured in CUDA graphs (the call counter
+// lives in device memory and the last block advances it).
 //
 // Supported modes:
-//   - world_size == 2: direct 1-shot FP16 exchange (unchanged bit-exact path).
+//   - world_size == 2: direct 1-shot FP16 exchange (unchanged bit-exact path):
+//     out = mine + peer in FP16, one rounding and commutative, so both ranks
+//     produce identical bits, the same as NCCL's two-rank FP16 sum.
 //   - world_size == 4:
 //       * Direct 1-shot (small payloads <= striped_min_bytes): each block
 //         publishes its slice to pinned host memory, waits on 3 peers, and
@@ -16,6 +25,35 @@
 //         independent and 100% CUDA-graph capturable.
 //   - Fused sum2 (host_reduce_sum2_out): folds (input_a + input_b) directly
 //     into the host-reduce write phase without an intermediate buffer or kernel.
+//
+// Slot reuse: double buffering by call parity. Before call n+2 overwrites
+// slot (n & 1), this rank has observed peer flags for call n+1, which peers
+// raise only after finishing call n on their own streams.
+//
+// The exchange kernel is adapted from kernels/skinny_ar.cu of
+// mzen17/v100-skinny-unify (https://github.com/mzen17/v100-skinny-unify),
+// which carries this notice:
+//
+//   MIT License. Copyright (c) 2026 v100-skinny contributors
+//
+//   Permission is hereby granted, free of charge, to any person obtaining a
+//   copy of this software and associated documentation files (the
+//   "Software"), to deal in the Software without restriction, including
+//   without limitation the rights to use, copy, modify, merge, publish,
+//   distribute, sublicense, and/or sell copies of the Software, and to permit
+//   persons to whom the Software is furnished to do so, subject to the
+//   following conditions:
+//
+//   The above copyright notice and this permission notice shall be included
+//   in all copies or substantial portions of the Software.
+//
+//   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+//   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+//   NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+//   DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+//   OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+//   USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>

@@ -12,6 +12,7 @@ import torch.distributed as dist
 
 from vllm.config import get_current_vllm_config_or_none
 from vllm.config.kernel import HostReduceConfig
+from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.platforms import current_platform
 
 _OPS_2 = ("host_reduce_open", "host_reduce_close", "host_reduce_out")
@@ -82,6 +83,10 @@ class HostReduceCommunicator:
             reasons: list[str | None] = [None] * self.world_size
             dist.all_gather_object(reasons, reason, group=group)
             reason = next((r for r in reasons if r is not None), None)
+            if reason is None:
+                same_node = in_the_same_node_as(group, source_rank=0)
+                if len(same_node) != self.world_size or not all(same_node):
+                    reason = "not_in_the_same_node"
             if reason is None:
                 access = [False] * self.world_size
                 dist.all_gather_object(
