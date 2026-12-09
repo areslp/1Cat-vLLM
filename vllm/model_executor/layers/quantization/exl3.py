@@ -412,10 +412,11 @@ class Exl3Config(QuantizationConfig):
 GROUP_MIN_TOKENS = int(os.environ.get("VLLM_EXL3_GROUP_MIN_TOKENS", "16"))
 PREFILL_GROUP_M16_MIN_TOKENS = int(os.environ.get("VLLM_EXL3_M16_MIN_TOKENS", "512"))
 PREFILL_GROUP_M32_MIN_TOKENS = int(os.environ.get("VLLM_EXL3_M32_MIN_TOKENS", "999999"))
+PREFILL_GROUP_M64_MIN_TOKENS = int(os.environ.get("VLLM_EXL3_M64_MIN_TOKENS", "999999"))
 DECODE_KSPLIT_W13 = int(os.environ.get("VLLM_EXL3_DECODE_KSPLIT_W13", "2"))
 DECODE_KSPLIT_W2 = int(os.environ.get("VLLM_EXL3_DECODE_KSPLIT_W2", "1"))
 DECODE_KSPLIT_MAX_TOKENS = int(os.environ.get("VLLM_EXL3_KSPLIT_MAX_TOKENS", "48"))
-MAX_WORKSPACE_CHUNK_TOKENS = 1024  # cap temporary MoE workspace peak during prefill/profiling
+MAX_WORKSPACE_CHUNK_TOKENS = int(os.environ.get("VLLM_EXL3_CHUNK_TOKENS", "1024"))
 _DECODE_WS_MAX_TOKENS = 64
 _DECODE_WS_CACHE: dict[tuple[int, int, int, int, int, int], dict[str, torch.Tensor]] = {}
 
@@ -428,11 +429,13 @@ def _get_exl3_decode_ws(
     max_g: int,
     max_ksplit_w13: int,
     max_ksplit_w2: int,
-) -> dict[str, torch.Tensor]:
+) -> dict[str, torch.Tensor] | None:
     """Reusable per-device decode scratch workspace shared across layers & CUDA graphs."""
     key = (device.index or 0, max_s, H, inter, max_g, max_ksplit_w13 * 16 + max_ksplit_w2)
     ws = _DECODE_WS_CACHE.get(key)
     if ws is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
         # buf_a holds (xg, xu) [2*S*H fp16] OR yd [ksplit_w2*S*H fp32] (non-overlapping lifetimes!)
         buf_a_bytes = max(2 * max_s * H * 2, max_ksplit_w2 * max_s * H * 4)
         # buf_b holds (yg, yu) [2*ksplit_w13*S*inter fp32] OR hd [S*inter fp16]
@@ -551,13 +554,14 @@ def exl3_moe_forward(
 
     # Reuse a compact persistent scratch buffer during decode / CUDA Graph capture
     # to avoid duplicating intermediates across 48 layers and captured batch sizes.
-    use_ws = T <= _DECODE_WS_MAX_TOKENS and x.is_cuda
-    if use_ws:
+    ws = None
+    if T <= _DECODE_WS_MAX_TOKENS and x.is_cuda:
         max_s = _DECODE_WS_MAX_TOKENS * topk
         max_g = max_s // 8 + min(E, max_s)
         ws = _get_exl3_decode_ws(
             x.device, max_s, H, inter, max_g, max(DECODE_KSPLIT_W13, 1), max(DECODE_KSPLIT_W2, 1)
         )
+    if ws is not None:
         ba = ws["buf_a"]
         bb = ws["buf_b"]
         xg = ba[: S * H * 2].view(torch.float16).view(S, H)
@@ -593,8 +597,10 @@ def exl3_moe_forward(
         ops.exl3_moe_post_out(out, yd, topk_ids, topk_weights, w2_svh, ksplit_w2)
         return out
 
-    # Eager prefill path: select multi-tile group size M=32 / M=16 / M=8
-    if T >= PREFILL_GROUP_M32_MIN_TOKENS:
+    # Eager prefill path: select multi-tile group size M=64 / M=32 / M=16 / M=8
+    if T >= PREFILL_GROUP_M64_MIN_TOKENS and not colmajor:
+        group_m = 64
+    elif T >= PREFILL_GROUP_M32_MIN_TOKENS:
         group_m = 32
     elif T >= PREFILL_GROUP_M16_MIN_TOKENS:
         group_m = 16

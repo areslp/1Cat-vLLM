@@ -362,7 +362,7 @@ __global__ void __launch_bounds__(kWarps * 32) exl3_gemv_grouped_kernel(
     y = y2;
   }
   const int* gr = rows + static_cast<int64_t>(g) * 8;
-  if (gr[0] < 0 || gexp[g] < 0) return;
+  if (gexp[g] < 0 || gr[0] < 0) return;
   int n0 = blockIdx.x * 32;
   int q = (lane >> 2) & 3;
   int nw = 8 * q + (lane >> 4) * 4 + lane % 4;
@@ -433,7 +433,7 @@ __global__ void __launch_bounds__(kWarps * 32) exl3_gemm_grouped_mt_kernel(
     y = y2;
   }
   const int* gr = rows + static_cast<int64_t>(g) * kM;
-  if (gr[0] < 0 || gexp[g] < 0) return;
+  if (gexp[g] < 0 || gr[0] < 0) return;
 
   int active_tiles = 1;
 #pragma unroll
@@ -508,6 +508,163 @@ __global__ void __launch_bounds__(kWarps * 32) exl3_gemm_grouped_mt_kernel(
       y[(z_off + so) * n + n0 + nn] = acc;
     }
     if (mt + 1 < active_tiles) __syncthreads();
+  }
+}
+
+// Cooperative M-split SMEM grouped kernel (sm80 tile order, ksplit == 1,
+// ktiles_total % 4 == 0): 4 warps cooperatively decode 4 consecutive k-tiles
+// into 4 KB bank-conflict-free shared memory (uint2 smem_b[4][4][32]), then
+// each warp computes its own disjoint 8 * MTilesPerWarp rows via mma884.
+// MTilesPerWarp == 1 -> M = 32 (4 warps x 8 rows), MTilesPerWarp == 2 -> M = 64
+// (4 warps x 16 rows). Zero stack frame, zero cross-warp K-reduction.
+template <int K, int CB, int MTilesPerWarp>
+__global__ void __launch_bounds__(kWarps * 32) exl3_gemm_grouped_coop_kernel(
+    const uint32_t* __restrict__ trellis, const int* __restrict__ gexp,
+    const int* __restrict__ rows, const half* __restrict__ x,
+    float* __restrict__ y, int k, int n, int64_t expert_words, int G, int S,
+    int ktiles_total, const uint32_t* __restrict__ trellis2,
+    const half* __restrict__ x2, float* __restrict__ y2) {
+  static_assert(MTilesPerWarp == 1 || MTilesPerWarp == 2);
+  constexpr int kM = kWarps * 8 * MTilesPerWarp;
+  int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  int g = blockIdx.y;
+  if (g >= G) {
+    g -= G;
+    trellis = trellis2;
+    x = x2;
+    y = y2;
+  }
+  const int exp_id = gexp[g];
+  if (exp_id < 0) return;
+  const int* gr = rows + static_cast<int64_t>(g) * kM;
+  if (gr[0] < 0) return;
+
+  const int n0 = blockIdx.x * 32;
+  const int q = (lane >> 2) & 3;
+  const int nw = 8 * q + (lane >> 4) * 4 + (lane & 3);
+  const int t = nw >> 4, c = nw & 15;
+  const int row = (lane >> 4) * 4 + (lane & 3);
+  const uint32_t* tr = trellis + static_cast<int64_t>(exp_id) * expert_words;
+  constexpr int kTW = 8 * K;
+  Window<K, false> win(t, c);
+
+  const int warp_row0 = warp * 8 * MTilesPerWarp;
+  const int slot0 = gr[warp_row0 + row];
+  const bool on0 = slot0 >= 0;
+  const half* xr0 = x + static_cast<int64_t>(on0 ? slot0 : 0) * k;
+
+  int slot1 = -1;
+  bool on1 = false;
+  const half* xr1 = x;
+  if constexpr (MTilesPerWarp == 2) {
+    slot1 = gr[warp_row0 + 8 + row];
+    on1 = slot1 >= 0;
+    xr1 = x + static_cast<int64_t>(on1 ? slot1 : 0) * k;
+  }
+
+  float d0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float d1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  __shared__ union {
+    uint2 b[4][4][32];       // 4096 B: [k-step 0..3][run u 0..3][lane 0..31]
+    float out[4][8][32];     // 4096 B: [warp 0..3][m 0..7][n 0..31]
+  } smem;
+
+  const int o0 = win.o[0] & 31;
+  const bool warp_has_row0 = (gr[warp_row0] >= 0);
+  const bool warp_has_row1 =
+      (MTilesPerWarp == 2) ? (gr[warp_row0 + 8] >= 0) : false;
+
+  for (int tk = 0; tk < ktiles_total; tk += 4) {
+    // Phase 1: 4 warps cooperatively decode 4 consecutive k-tiles into smem.b
+    LaneWords<K, false> lw;
+    lw.load(strip_block(tr, n0, tk + warp, ktiles_total, kTW), win);
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      constexpr int kStep = 8 * K;
+      const int ml = (kStep * u) >> 5, ol = (kStep * u) & 31;
+      const int ou = o0 + ol;
+      const bool carry = ou >= 32;
+      uint32_t bv[2];
+      decode_run<K, 4, CB>(carry ? lw.w[ml + 1] : lw.w[ml],
+                           carry ? lw.w[ml + 2] : lw.w[ml + 1], ou & 31, bv);
+      smem.b[warp][u][lane] = make_uint2(bv[0], bv[1]);
+    }
+    __syncthreads();
+
+    // Phase 2: each warp multiplies its own 8 (or 16) rows across all 4 k-tiles
+    if (warp_has_row0) {
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const int off = (tk + s) * 16;
+        uint4 lo0 = on0 ? *reinterpret_cast<const uint4*>(xr0 + off)
+                        : make_uint4(0, 0, 0, 0);
+        uint4 hi0 = on0 ? *reinterpret_cast<const uint4*>(xr0 + off + 8)
+                        : make_uint4(0, 0, 0, 0);
+        const uint32_t xw0[8] = {lo0.x, lo0.y, lo0.z, lo0.w,
+                                 hi0.x, hi0.y, hi0.z, hi0.w};
+        uint32_t xw1[8];
+        if constexpr (MTilesPerWarp == 2) {
+          if (warp_has_row1) {
+            uint4 lo1 = on1 ? *reinterpret_cast<const uint4*>(xr1 + off)
+                            : make_uint4(0, 0, 0, 0);
+            uint4 hi1 = on1 ? *reinterpret_cast<const uint4*>(xr1 + off + 8)
+                            : make_uint4(0, 0, 0, 0);
+            xw1[0] = lo1.x; xw1[1] = lo1.y; xw1[2] = lo1.z; xw1[3] = lo1.w;
+            xw1[4] = hi1.x; xw1[5] = hi1.y; xw1[6] = hi1.z; xw1[7] = hi1.w;
+          }
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          uint2 bv = smem.b[s][u][lane];
+          uint32_t b[2] = {bv.x, bv.y};
+          uint32_t a0[2] = {xw0[u], xw0[u + 4]};
+          mma884(d0, a0, b);
+          if constexpr (MTilesPerWarp == 2) {
+            if (warp_has_row1) {
+              uint32_t a1[2] = {xw1[u], xw1[u + 4]};
+              mma884(d1, a1, b);
+            }
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  // Epilogue: each warp writes its own 8 (or 16) rows via per-warp smem.out[warp]
+  if (warp_has_row0) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      smem.out[warp][(lane & 1) + ((i >> 1) & 1) * 2 + (lane >= 16 ? 4 : 0)]
+              [8 * q + ((i >> 2) & 1) * 4 + (lane & 2) + (i & 1)] = d0[i];
+    }
+    __syncwarp();
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      int so = gr[warp_row0 + m];
+      if (so >= 0) {
+        y[static_cast<int64_t>(so) * n + n0 + lane] = smem.out[warp][m][lane];
+      }
+    }
+  }
+  if constexpr (MTilesPerWarp == 2) {
+    if (warp_has_row1) {
+      __syncwarp();
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        smem.out[warp][(lane & 1) + ((i >> 1) & 1) * 2 + (lane >= 16 ? 4 : 0)]
+                [8 * q + ((i >> 2) & 1) * 4 + (lane & 2) + (i & 1)] = d1[i];
+      }
+      __syncwarp();
+#pragma unroll
+      for (int m = 0; m < 8; ++m) {
+        int so = gr[warp_row0 + 8 + m];
+        if (so >= 0) {
+          y[static_cast<int64_t>(so) * n + n0 + lane] = smem.out[warp][m][lane];
+        }
+      }
+    }
   }
 }
 
@@ -684,7 +841,7 @@ __global__ void __launch_bounds__(kWarps * 32) exl3_gemv_mixed_grouped_kernel(
   }
   const int* gr = rows + static_cast<int64_t>(g) * 8;
   const int e = gexp[g];
-  if (gr[0] < 0 || e < 0) return;
+  if (e < 0 || gr[0] < 0) return;
   const uint32_t* tr = trellis + offs[e];
   const int n0 = blockIdx.x * 32;
 #define EXL3_GROUP(KK) \
@@ -751,22 +908,25 @@ __global__ void exl3_pre_kernel(const half* __restrict__ x,
                                 half* __restrict__ out, int k, int topk, int S,
                                 const half* __restrict__ suh2,
                                 half* __restrict__ out2) {
-  int s = blockIdx.y;
-  if (s >= S) {
-    s -= S;
-    suh = suh2;
-    out = out2;
-  }
-  if (eid[s] < 0) return;
-  int o = glue_offset();
+  const int s = blockIdx.y;
+  const int e = eid[s];
+  if (e < 0) return;
+  const int o = glue_offset();
   if (o >= k) return;
-  float v[4], g[4];
-  load4h(x + static_cast<int64_t>(s / topk) * k + o, v);
-  load4h(suh + static_cast<int64_t>(eid[s]) * k + o, g);
+  float x4[4], g[4], v[4];
+  load4h(x + static_cast<int64_t>(s / topk) * k + o, x4);
+  load4h(suh + static_cast<int64_t>(e) * k + o, g);
 #pragma unroll
-  for (int i = 0; i < 4; ++i) v[i] *= g[i];
+  for (int i = 0; i < 4; ++i) v[i] = x4[i] * g[i];
   fwht128(v);
   store4h(out + static_cast<int64_t>(s) * k + o, v);
+  if (out2 != nullptr) {
+    load4h(suh2 + static_cast<int64_t>(e) * k + o, g);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = x4[i] * g[i];
+    fwht128(v);
+    store4h(out2 + static_cast<int64_t>(s) * k + o, v);
+  }
 }
 
 __global__ void exl3_mid_kernel(const float* __restrict__ yg,
@@ -878,11 +1038,32 @@ void launch_gemv(int group_m, int K, dim3 grid, cudaStream_t stream,
   const int ktiles_total = k / 16;
   const int kt = ktiles_total / (kWarps * ksplit);
 #define EXL3_LAUNCH(KK)                                                       \
-  if (group_m == 32) {                                                        \
-    exl3_gemm_grouped_mt_kernel<KK, kColMajor, CB, 4>                         \
-        <<<grid, kWarps * 32, 0, stream>>>(tr, ids, rows, x, y, k, n, kt, ew, \
-                                           count, S, ktiles_total, tr2, x2,   \
-                                           y2);                               \
+  if (group_m == 64) {                                                        \
+    if constexpr (!kColMajor) {                                               \
+      exl3_gemm_grouped_coop_kernel<KK, CB, 2>                                \
+          <<<dim3(grid.x, grid.y, 1), kWarps * 32, 0, stream>>>(              \
+              tr, ids, rows, x, y, k, n, ew, count, S, ktiles_total, tr2, x2, \
+              y2);                                                            \
+    }                                                                         \
+  } else if (group_m == 32) {                                                 \
+    if constexpr (!kColMajor) {                                               \
+      if (ksplit == 1 && (ktiles_total & 3) == 0) {                           \
+        exl3_gemm_grouped_coop_kernel<KK, CB, 1>                              \
+            <<<dim3(grid.x, grid.y, 1), kWarps * 32, 0, stream>>>(            \
+                tr, ids, rows, x, y, k, n, ew, count, S, ktiles_total, tr2,   \
+                x2, y2);                                                      \
+      } else {                                                                \
+        exl3_gemm_grouped_mt_kernel<KK, kColMajor, CB, 4>                     \
+            <<<grid, kWarps * 32, 0, stream>>>(tr, ids, rows, x, y, k, n, kt, \
+                                               ew, count, S, ktiles_total,    \
+                                               tr2, x2, y2);                  \
+      }                                                                       \
+    } else {                                                                  \
+      exl3_gemm_grouped_mt_kernel<KK, kColMajor, CB, 4>                       \
+          <<<grid, kWarps * 32, 0, stream>>>(tr, ids, rows, x, y, k, n, kt,   \
+                                             ew, count, S, ktiles_total, tr2, \
+                                             x2, y2);                         \
+    }                                                                         \
   } else if (group_m == 16) {                                                 \
     exl3_gemm_grouped_mt_kernel<KK, kColMajor, CB, 2>                         \
         <<<grid, kWarps * 32, 0, stream>>>(tr, ids, rows, x, y, k, n, kt, ew, \
@@ -955,10 +1136,10 @@ void exl3_moe_pre_out(torch::Tensor out, std::optional<torch::Tensor> out2,
                 "pre: shape mismatch");
   }
   if (S == 0) return;
-  TORCH_CHECK(fused * S <= kMaxGridY, "EXL3 MoE: too many slots per launch");
+  TORCH_CHECK(S <= kMaxGridY, "EXL3 MoE: too many slots per launch");
   const at::cuda::OptionalCUDAGuard guard(x.device());
   auto stream = at::cuda::getCurrentCUDAStream();
-  exl3_pre_kernel<<<dim3(glue_blocks(k), fused * S), kGlueWarps * 32, 0,
+  exl3_pre_kernel<<<dim3(glue_blocks(k), S), kGlueWarps * 32, 0,
                     stream>>>(
       reinterpret_cast<const half*>(x.data_ptr<at::Half>()),
       topk_ids.data_ptr<int>(),
@@ -1013,8 +1194,10 @@ void exl3_moe_gemv_out(torch::Tensor y, std::optional<torch::Tensor> y2,
   if (group_rows.has_value()) {
     check_cuda(*group_rows, "group_rows", at::kInt, 2, x);
     group_m = static_cast<int>(group_rows->size(1));
-    TORCH_CHECK(group_m == 8 || group_m == 16 || group_m == 32,
-                "gemv: group_rows width must be 8, 16, or 32");
+    TORCH_CHECK(group_m == 8 || group_m == 16 || group_m == 32 || group_m == 64,
+                "gemv: group_rows width must be 8, 16, 32, or 64");
+    TORCH_CHECK(!(group_m == 64 && (colmajor || ksplit != 1 || ((k / 16) & 3) != 0)),
+                "gemv: group_m=64 requires sm80 tile order, ksplit=1, and k%64==0");
     TORCH_CHECK(group_rows->size(0) == count, "gemv: group_rows count mismatch");
     rows_ptr = group_rows->data_ptr<int>();
   } else {
@@ -1222,102 +1405,95 @@ __global__ void exl3_group_slots_det_kernel(const int* __restrict__ eid, int S,
                                             int E, int G, int M,
                                             int* __restrict__ gexp,
                                             int* __restrict__ rows) {
-  // 32 parallel slices over S; uint16_t scount[32 * E] fits in 8 KB for E=128.
-  constexpr int kSlices = 32;
+  // Fast coalesced 256-thread expert grouping:
+  // Each slot s is an independent row of y[s] = x[s] @ T[e], so slot ordering
+  // within a group does not affect any floating-point operation or y[s] bits.
+  // Supports E <= 512 in shared memory with warp-parallel prefix sum.
   extern __shared__ int smem[];
-  int* counts = smem;                                       // [E]
-  int* gbase = smem + E;                                    // [E]
-  uint16_t* scount = reinterpret_cast<uint16_t*>(gbase + E); // [kSlices * E]
+  int* counts = smem;          // [E]
+  int* gbase = smem + E;       // [E]
+  int* wpos = smem + 2 * E;    // [E]
+  __shared__ int s_warp_sum[8];
+  __shared__ int s_total_g;
 
-  for (int g = threadIdx.x; g < G; g += blockDim.x) gexp[g] = -1;
-  for (int i = threadIdx.x; i < G * M; i += blockDim.x) rows[i] = -1;
-  for (int e = threadIdx.x; e < E; e += blockDim.x) counts[e] = 0;
-
-  const bool fast_sliced = (E <= 256 && S <= 65535);
-  if (fast_sliced) {
-    for (int i = threadIdx.x; i < kSlices * E; i += blockDim.x) scount[i] = 0;
+  const int tid = threadIdx.x;
+  for (int e = tid; e < E; e += blockDim.x) {
+    counts[e] = 0;
+    wpos[e] = 0;
   }
   __syncthreads();
 
-  if (fast_sliced) {
-    const int chunk = (S + kSlices - 1) / kSlices;
-    if (threadIdx.x < kSlices) {
-      const int tid = threadIdx.x;
-      const int s0 = tid * chunk;
-      const int s1 = min(S, s0 + chunk);
-      uint16_t* my = scount + tid * E;
-      for (int s = s0; s < s1; ++s) {
-        int e = eid[s];
-        if (e >= 0 && e < E) my[e] += 1;
+  // 1. Coalesced count over all S slots with all 256 threads
+  for (int s = tid; s < S; s += blockDim.x) {
+    int e = eid[s];
+    if (e >= 0 && e < E) atomicAdd(&counts[e], 1);
+  }
+  __syncthreads();
+
+  // 2. Exclusive prefix sum of ng[e] = ceil(counts[e] / M)
+  if (E <= 256) {
+    int ng = (tid < E) ? ((counts[tid] + M - 1) / M) : 0;
+    int lane = tid & 31, warp = tid >> 5;
+    int val = ng;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      int n = __shfl_up_sync(0xffffffffu, val, off);
+      if (lane >= off) val += n;
+    }
+    if (lane == 31) s_warp_sum[warp] = val;
+    __syncthreads();
+    if (warp == 0) {
+      int wv = (lane < 8) ? s_warp_sum[lane] : 0;
+#pragma unroll
+      for (int off = 1; off < 8; off <<= 1) {
+        int n = __shfl_up_sync(0xffffffffu, wv, off);
+        if (lane >= off) wv += n;
       }
+      if (lane < 8) s_warp_sum[lane] = wv;
     }
     __syncthreads();
-
-    // Exclusive prefix sum across slices for each expert -> deterministic offsets
-    for (int e = threadIdx.x; e < E; e += blockDim.x) {
-      int sum = 0;
-      for (int t = 0; t < kSlices; ++t) {
-        int c = scount[t * E + e];
-        scount[t * E + e] = static_cast<uint16_t>(sum);
-        sum += c;
-      }
-      counts[e] = sum;
-    }
-    __syncthreads();
-
-    if (threadIdx.x == 0) {
+    int prefix = (warp > 0 ? s_warp_sum[warp - 1] : 0) + val - ng;
+    if (tid < E) gbase[tid] = prefix;
+    if (tid == E - 1) s_total_g = prefix + ng;
+  } else {
+    if (tid == 0) {
       int acc = 0;
       for (int e = 0; e < E; ++e) {
         gbase[e] = acc;
         acc += (counts[e] + M - 1) / M;
       }
+      s_total_g = acc;
     }
-    __syncthreads();
+  }
+  __syncthreads();
 
-    for (int e = threadIdx.x; e < E; e += blockDim.x) {
-      int ng = (counts[e] + M - 1) / M;
-      int b = gbase[e];
-      for (int k = 0; k < ng; ++k) gexp[b + k] = e;
+  const int total_g = s_total_g;
+  // 3. Mark inactive groups gexp[total_g..G-1] = -1 (kernels check gexp[g]<0 first)
+  for (int g = total_g + tid; g < G; g += blockDim.x) {
+    gexp[g] = -1;
+  }
+  // Fill active gexp[b..b+ng-1] and pad ONLY the tail slots of each expert's last group
+  for (int e = tid; e < E; e += blockDim.x) {
+    int c = counts[e];
+    if (c == 0) continue;
+    int ng = (c + M - 1) / M;
+    int b = gbase[e];
+    for (int k = 0; k < ng; ++k) gexp[b + k] = e;
+    int rem = c % M;
+    if (rem != 0) {
+      int last_g = b + ng - 1;
+      for (int r = rem; r < M; ++r) rows[last_g * M + r] = -1;
     }
-    __syncthreads();
+  }
+  __syncthreads();
 
-    if (threadIdx.x < kSlices) {
-      const int tid = threadIdx.x;
-      const int s0 = tid * chunk;
-      const int s1 = min(S, s0 + chunk);
-      uint16_t* my = scount + tid * E;
-      for (int s = s0; s < s1; ++s) {
-        int e = eid[s];
-        if (e >= 0 && e < E) {
-          int pos = my[e]++;
-          int g = gbase[e] + pos / M;
-          rows[g * M + (pos % M)] = s;
-        }
-      }
-    }
-  } else {
-    // Fallback for E > 256 or huge S: single-thread deterministic scan
-    if (threadIdx.x == 0) {
-      for (int s = 0; s < S; ++s) {
-        int e = eid[s];
-        if (e >= 0 && e < E) counts[e] += 1;
-      }
-      int acc = 0;
-      for (int e = 0; e < E; ++e) {
-        gbase[e] = acc;
-        int ng = (counts[e] + M - 1) / M;
-        for (int k = 0; k < ng; ++k) gexp[acc + k] = e;
-        acc += ng;
-        counts[e] = 0;
-      }
-      for (int s = 0; s < S; ++s) {
-        int e = eid[s];
-        if (e >= 0 && e < E) {
-          int pos = counts[e]++;
-          int g = gbase[e] + pos / M;
-          rows[g * M + (pos % M)] = s;
-        }
-      }
+  // 4. Coalesced scatter of all active slots across all 256 threads
+  for (int s = tid; s < S; s += blockDim.x) {
+    int e = eid[s];
+    if (e >= 0 && e < E) {
+      int pos = atomicAdd(&wpos[e], 1);
+      int g = gbase[e] + pos / M;
+      rows[g * M + (pos % M)] = s;
     }
   }
 }
@@ -1332,18 +1508,15 @@ void exl3_moe_group_out(torch::Tensor gexp, torch::Tensor rows,
   const int G = static_cast<int>(gexp.size(0));
   const int M = static_cast<int>(rows.size(1));
   TORCH_CHECK(E > 0 && E <= 1024, "exl3_moe_group_out: num_experts out of range");
-  TORCH_CHECK(M == 8 || M == 16 || M == 32,
-              "exl3_moe_group_out: group width must be 8, 16, or 32");
+  TORCH_CHECK(M == 8 || M == 16 || M == 32 || M == 64,
+              "exl3_moe_group_out: group width must be 8, 16, 32, or 64");
   TORCH_CHECK(rows.size(0) == G, "exl3_moe_group_out: rows shape mismatch");
   TORCH_CHECK(G >= S / M + std::min(E, S),
               "exl3_moe_group_out: gexp buffer too small");
   if (G == 0) return;
   const at::cuda::OptionalCUDAGuard guard(topk_ids.device());
   auto stream = at::cuda::getCurrentCUDAStream();
-  size_t smem_bytes = static_cast<size_t>(2 * E) * sizeof(int);
-  if (E <= 256 && S <= 65535) {
-    smem_bytes += static_cast<size_t>(32 * E) * sizeof(uint16_t);
-  }
+  size_t smem_bytes = static_cast<size_t>(3 * E) * sizeof(int);
   exl3_group_slots_det_kernel<<<1, 256, smem_bytes, stream>>>(
       topk_ids.data_ptr<int>(), S, E, G, M, gexp.data_ptr<int>(),
       rows.data_ptr<int>());

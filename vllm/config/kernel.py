@@ -722,14 +722,14 @@ class TopologyAllReduceConfig:
 
 @config
 class HostReduceConfig:
-    """Two-rank FP16 all-reduce through pinned host memory for GPU pairs without
-    peer access; exact, the same bits as NCCL's two-rank sum."""
+    """Two-rank and four-rank FP16 all-reduce through pinned host memory for GPU
+    groups without peer access (deterministic FP32 sum for world_size=4)."""
 
     enabled: bool = True
-    """Admit the operator for two-rank groups whose GPUs NCCL cannot connect
-    peer to peer."""
+    """Admit the operator for two-rank or four-rank groups whose GPUs NCCL
+    cannot connect peer to peer."""
 
-    max_bytes: int = Field(default=262144, gt=0, le=4194304, multiple_of=16)
+    max_bytes: int = Field(default=262144, gt=0, le=33554432, multiple_of=16)
     """Largest payload; larger all-reduces stay on NCCL."""
 
 

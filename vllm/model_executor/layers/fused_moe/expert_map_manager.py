@@ -122,7 +122,10 @@ def determine_expert_placement_strategy(
 ) -> ExpertPlacementStrategy:
     if expert_placement_strategy == "round_robin":
         round_robin_supported = (
-            (num_expert_group is not None and num_expert_group > 1)
+            (
+                (num_expert_group is not None and num_expert_group > 1)
+                or not moe_parallel_config.use_all2all_kernels
+            )
             and num_redundant_experts == 0
             and not enable_eplb
         )
