@@ -1,3 +1,4 @@
+import os
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SM70 auxiliary bindings and their fake implementations."""
@@ -69,7 +70,7 @@ def qwen38_shared_down_gated_sm70_out(
     down_weight: torch.Tensor,
     gate_weight: torch.Tensor,
 ) -> None:
-    _op("qwen38_shared_down_gated_sm70_out")(
+    (_op("qwen38_shared_down_gated_sm70_v2_out") if (os.environ.get("VLLM_PP1444_DENSE_V2", "1") != "0" and hasattr(torch.ops._C, "qwen38_shared_down_gated_sm70_v2_out")) else _op("qwen38_shared_down_gated_sm70_out"))(
         out, hidden_x, act_out, down_weight, gate_weight
     )
 
@@ -845,5 +846,17 @@ if hasattr(torch.ops._C, "sm70_hc_ll_allreduce_combine_norm_out"):
         seq: torch.Tensor,
         ar_ptrs: list[int],
         logical_rank: int,
+    ) -> None:
+        return None
+
+if hasattr(torch.ops._C, "qwen38_shared_down_gated_sm70_v2_out"):
+
+    @register_fake("_C::qwen38_shared_down_gated_sm70_v2_out")
+    def _qwen38_shared_down_gated_sm70_v2_out_fake(
+        out: torch.Tensor,
+        hidden_x: torch.Tensor,
+        act_out: torch.Tensor,
+        down_weight: torch.Tensor,
+        gate_weight: torch.Tensor,
     ) -> None:
         return None

@@ -88,7 +88,7 @@ def verify_bound(
         rbuf,
         rn,
         None,
-        per_request if requests > 1 or replay is not None else tokens,
+        per_request if requests > 1 else tokens,
         rmap,
         ckt,
         cks,

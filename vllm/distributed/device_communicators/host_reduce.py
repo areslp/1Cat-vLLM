@@ -112,14 +112,17 @@ class HostReduceCommunicator:
             paths, src=dist.get_global_rank(self.group, 0), group=self.group
         )
         with torch.accelerator.device_index(self.device.index):
-            if self.world_size == 2:
-                self.handle = torch.ops._C.host_reduce_open(
-                    paths[0], self.rank, self.max_bytes
-                )
-            else:
-                self.handle = torch.ops._C.host_reduce4_open(
-                    paths[0], self.rank, self.world_size, self.max_bytes
-                )
+            for r in range(self.world_size):
+                if self.rank == r:
+                    if self.world_size == 2:
+                        self.handle = torch.ops._C.host_reduce_open(
+                            paths[0], self.rank, self.max_bytes
+                        )
+                    else:
+                        self.handle = torch.ops._C.host_reduce4_open(
+                            paths[0], self.rank, self.world_size, self.max_bytes
+                        )
+                dist.barrier(group=self.group)
         dist.barrier(group=self.group)
         if self.rank == 0:
             try:

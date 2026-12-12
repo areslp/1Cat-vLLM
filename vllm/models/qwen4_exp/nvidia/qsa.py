@@ -1333,13 +1333,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 and dcp2_rt.enabled
                 and dcp_world_size == 2
                 and query.dtype == torch.float16
-                and 0 < query.shape[0] <= 64
+                and 0 < query.shape[0] <= getattr(dcp2_rt, "max_m", 64)
                 and query.shape[1] == 6
                 and query.shape[2] == 256
                 and query.stride(2) == 1
                 and positions.dtype == torch.int64
                 and lengths.dtype == torch.int32
-                and 0 < lengths.shape[0] <= 128
+                and 0 < lengths.shape[0] <= getattr(dcp2_rt, "max_m", 128)
             ):
                 gathered_query, local_positions, local_lengths = dcp2_rt.q_prep(
                     query,

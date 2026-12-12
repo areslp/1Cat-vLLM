@@ -11,6 +11,7 @@ linear path.
 
 from __future__ import annotations
 
+import os
 from types import MethodType
 from typing import NamedTuple
 
@@ -30,6 +31,16 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
 logger = init_logger(__name__)
+
+_PP1444_DENSE_V2 = os.environ.get("VLLM_PP1444_DENSE_V2", "1") != "0"
+
+
+def _sm70_c_op(name: str):
+    if _PP1444_DENSE_V2:
+        v2 = getattr(torch.ops._C, name.replace("_out", "_v2_out"), None)
+        if v2 is not None:
+            return v2
+    return getattr(torch.ops._C, name)
 
 
 class _GemvPlan(NamedTuple):
@@ -432,13 +443,13 @@ def _qwen38_sm70_shared_up(
             if partial is None or partial.device != x.device:
                 partial = torch.empty(8, dtype=torch.float16, device=x.device)[:0]
                 _EMPTY_PARTIAL_FP16[dev_idx] = partial
-            torch.ops._C.qwen38_shared_up_batch_sm70_out(out, partial, x, packed)
+            _sm70_c_op("qwen38_shared_up_batch_sm70_out")(out, partial, x, packed)
         else:
             partial = _EMPTY_PARTIAL_FP32.get(dev_idx)
             if partial is None or partial.device != x.device:
                 partial = torch.empty(8, dtype=torch.float32, device=x.device)[:0]
                 _EMPTY_PARTIAL_FP32[dev_idx] = partial
-            torch.ops._C.qwen38_shared_up_batch_fp32_sm70_out(out, partial, x, packed)
+            _sm70_c_op("qwen38_shared_up_batch_fp32_sm70_out")(out, partial, x, packed)
         logger.info_once(
             "SM70 MTP4 shared-expert batch projection enabled (partials=%s).",
             partial.dtype,
@@ -603,14 +614,14 @@ def _qwen38_sm70_fp16_gemv(
 ) -> torch.Tensor:
     if dense_batch and _can_use_dense_batch(x, weight, role):
         out = x.new_empty((x.shape[0], weight.shape[0]))
-        torch.ops._C.qwen38_dense_batch_sm70_out(out, x, weight)
+        _sm70_c_op("qwen38_dense_batch_sm70_out")(out, x, weight)
         logger.info_once("SM70 Qwen3.8 exact small-batch dense projections enabled.")
         return out
     # Above 40 rows the router falls through to cuBLAS (15 us at 80 rows),
     # which beats 40-row pieces of the batch kernel (27 us).
     if role.endswith(_ROUTER_SUFFIX) and _router_batch_runtime_ok(x, packed_router):
         out = x.new_empty((x.shape[0], 512))
-        torch.ops._C.qwen38_router_batch_sm70_out(out, x, packed_router)
+        _sm70_c_op("qwen38_router_batch_sm70_out")(out, x, packed_router)
         logger.info_once("SM70 MTP4 batch router with ordered FP32 splits enabled.")
         return out
     shape = (weight.shape[0], weight.shape[1])
@@ -685,7 +696,7 @@ def _qwen38_sm70_fp16_gemv_into(
         and out.is_contiguous()
         and out.data_ptr() % 16 == 0
     ):
-        torch.ops._C.qwen38_dense_batch_sm70_out(out, x, weight)
+        _sm70_c_op("qwen38_dense_batch_sm70_out")(out, x, weight)
         logger.info_once("SM70 Qwen3.8 exact small-batch dense projections enabled.")
         return
     shape = (weight.shape[0], weight.shape[1])
@@ -844,11 +855,11 @@ def _qwen38_sm70_fp16_gdn_input(
         if _mtp_active() and hasattr(
             torch.ops._C, "qwen38_gdn_input_mtp_batch_sm70_out"
         ):
-            torch.ops._C.qwen38_gdn_input_mtp_batch_sm70_out(
+            _sm70_c_op("qwen38_gdn_input_mtp_batch_sm70_out")(
                 qkv, z, b, a, x, packed_qkvz, packed_ba
             )
         else:
-            torch.ops._C.qwen38_gdn_input_batch_sm70_out(
+            _sm70_c_op("qwen38_gdn_input_batch_sm70_out")(
                 qkv, z, b, a, x, packed_qkvz, packed_ba
             )
         logger.info_once("SM70 Qwen3.8 checkpoint-FP16 batched GDN input enabled.")
@@ -930,11 +941,11 @@ def _qwen38_sm70_fp16_qsa_input(
         if _mtp_active() and hasattr(
             torch.ops._C, "qwen38_qsa_input_mtp_batch_sm70_out"
         ):
-            torch.ops._C.qwen38_qsa_input_mtp_batch_sm70_out(
+            _sm70_c_op("qwen38_qsa_input_mtp_batch_sm70_out")(
                 qkv, idx_qk, x2, packed_qkv, packed_idx
             )
         else:
-            torch.ops._C.qwen38_qsa_input_batch_sm70_out(
+            _sm70_c_op("qwen38_qsa_input_batch_sm70_out")(
                 qkv, idx_qk, x2, packed_qkv, packed_idx
             )
         logger.info_once("SM70 Qwen3.8 checkpoint-FP16 batched QSA input enabled.")

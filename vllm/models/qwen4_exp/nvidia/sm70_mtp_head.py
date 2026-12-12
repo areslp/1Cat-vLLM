@@ -129,6 +129,9 @@ class MTPQPN8Head(nn.Module):
                 False,
             )
             pairs = logits.new_empty((rows, 2), dtype=torch.float32)
+            if hasattr(torch.ops._C, "sm70_mtp_hot_local_top1_out"):
+                torch.ops._C.sm70_mtp_hot_local_top1_out(pairs, logits, self.hot_ids)
+                return pairs
             partial = logits.new_empty(
                 (rows, (hot + 511) // 512, 2), dtype=torch.float32
             )

@@ -153,9 +153,14 @@ struct LaneWords {
       w[2] = __ldg(blk + win.ja[1]);
       w[3] = __ldg(blk + win.jb[1]);
     } else {
-      const int base = win.ja[0] % kTW, t0 = win.ja[0] - base;
+      const int base = win.ja[0] >= kTW ? (win.ja[0] - kTW) : win.ja[0];
+      const int t0 = win.ja[0] - base;
 #pragma unroll
-      for (int m = 0; m < kCount; ++m) w[m] = __ldg(blk + t0 + (base + m) % kTW);
+      for (int m = 0; m < kCount; ++m) {
+        int idx = base + m;
+        if (idx >= kTW) idx -= kTW;
+        w[m] = __ldg(blk + t0 + idx);
+      }
     }
   }
   __device__ __forceinline__ void zero() {
@@ -668,6 +673,611 @@ __global__ void __launch_bounds__(kWarps * 32) exl3_gemm_grouped_coop_kernel(
   }
 }
 
+
+// ============================================================================
+
+// 8-warp cooperative grouped M=128 prefill kernel (256 threads, 8 k-tiles/sync):
+// For T=4096 prefill (~80 tokens/expert average), group_m=128 keeps 65..128-token
+// experts in a SINGLE group (cutting trellis decode & weight reads ~35-45% vs M=64)
+// and halves __syncthreads() count (8 k-tiles per sync).
+template <int K, int CB>
+__global__ void __launch_bounds__(256, 3) exl3_gemm_grouped_coop_m128_kernel(
+    const uint32_t* __restrict__ trellis, const int* __restrict__ gexp,
+    const int* __restrict__ rows, const half* __restrict__ x,
+    float* __restrict__ y, int k, int n, int64_t expert_words, int G, int S,
+    int ktiles_total, const uint32_t* __restrict__ trellis2,
+    const half* __restrict__ x2, float* __restrict__ y2) {
+  constexpr int kM = 128;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;  // warp 0..7
+  int g = blockIdx.y;
+  if (g >= G) {
+    g -= G;
+    trellis = trellis2;
+    x = x2;
+    y = y2;
+  }
+  const int exp_id = gexp[g];
+  if (exp_id < 0) return;
+  const int* gr = rows + static_cast<int64_t>(g) * kM;
+  if (gr[0] < 0) return;
+
+  const int n0 = blockIdx.x * 32;
+  const int q = (lane >> 2) & 3;
+  const int nw = 8 * q + (lane >> 4) * 4 + (lane & 3);
+  const int t = nw >> 4, c = nw & 15;
+  const int row = (lane >> 4) * 4 + (lane & 3);
+  const uint32_t* tr = trellis + static_cast<int64_t>(exp_id) * expert_words;
+  constexpr int kTW = 8 * K;
+  Window<K, false> win(t, c);
+
+  const int warp_row0 = warp * 16;
+  const int slot0 = gr[warp_row0 + row];
+  const bool on0 = slot0 >= 0;
+  const half* xr0 = x + static_cast<int64_t>(on0 ? slot0 : 0) * k;
+  const int slot1 = gr[warp_row0 + 8 + row];
+  const bool on1 = slot1 >= 0;
+  const half* xr1 = x + static_cast<int64_t>(on1 ? slot1 : 0) * k;
+
+  float d0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float d1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  __shared__ union {
+    uint2 b[8][4][32];       // 8192 B: [k-step 0..7][run u 0..3][lane 0..31]
+    float out[8][8][32];     // 8192 B: [warp 0..7][m 0..7][n 0..31]
+  } smem;
+
+  const int o0 = win.o[0] & 31;
+  const bool warp_has_row0 = (gr[warp_row0] >= 0);
+  const bool warp_has_row1 = (gr[warp_row0 + 8] >= 0);
+
+  for (int tk = 0; tk < ktiles_total; tk += 8) {
+    LaneWords<K, false> lw;
+    lw.load(strip_block(tr, n0, tk + warp, ktiles_total, kTW), win);
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      constexpr int kStep = 8 * K;
+      const int ml = (kStep * u) >> 5, ol = (kStep * u) & 31;
+      const int ou = o0 + ol;
+      const bool carry = ou >= 32;
+      uint32_t bv[2];
+      decode_run<K, 4, CB>(carry ? lw.w[ml + 1] : lw.w[ml],
+                           carry ? lw.w[ml + 2] : lw.w[ml + 1], ou & 31, bv);
+      smem.b[warp][u][lane] = make_uint2(bv[0], bv[1]);
+    }
+    __syncthreads();
+
+    if (warp_has_row0) {
+#pragma unroll
+      for (int s = 0; s < 8; ++s) {
+        const int off = (tk + s) * 16;
+        uint4 lo0 = on0 ? *reinterpret_cast<const uint4*>(xr0 + off)
+                        : make_uint4(0, 0, 0, 0);
+        uint4 hi0 = on0 ? *reinterpret_cast<const uint4*>(xr0 + off + 8)
+                        : make_uint4(0, 0, 0, 0);
+        const uint32_t xw0[8] = {lo0.x, lo0.y, lo0.z, lo0.w,
+                                 hi0.x, hi0.y, hi0.z, hi0.w};
+        uint32_t xw1[8];
+        if (warp_has_row1) {
+          uint4 lo1 = on1 ? *reinterpret_cast<const uint4*>(xr1 + off)
+                          : make_uint4(0, 0, 0, 0);
+          uint4 hi1 = on1 ? *reinterpret_cast<const uint4*>(xr1 + off + 8)
+                          : make_uint4(0, 0, 0, 0);
+          xw1[0] = lo1.x; xw1[1] = lo1.y; xw1[2] = lo1.z; xw1[3] = lo1.w;
+          xw1[4] = hi1.x; xw1[5] = hi1.y; xw1[6] = hi1.z; xw1[7] = hi1.w;
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          uint2 bv = smem.b[s][u][lane];
+          uint32_t b[2] = {bv.x, bv.y};
+          uint32_t a0[2] = {xw0[u], xw0[u + 4]};
+          mma884(d0, a0, b);
+          if (warp_has_row1) {
+            uint32_t a1[2] = {xw1[u], xw1[u + 4]};
+            mma884(d1, a1, b);
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  if (warp_has_row0) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      smem.out[warp][(lane & 1) + ((i >> 1) & 1) * 2 + (lane >= 16 ? 4 : 0)]
+              [8 * q + ((i >> 2) & 1) * 4 + (lane & 2) + (i & 1)] = d0[i];
+    }
+    __syncwarp();
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      int so = gr[warp_row0 + m];
+      if (so >= 0) {
+        y[static_cast<int64_t>(so) * n + n0 + lane] = smem.out[warp][m][lane];
+      }
+    }
+  }
+  if (warp_has_row1) {
+    __syncwarp();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      smem.out[warp][(lane & 1) + ((i >> 1) & 1) * 2 + (lane >= 16 ? 4 : 0)]
+              [8 * q + ((i >> 2) & 1) * 4 + (lane & 2) + (i & 1)] = d1[i];
+    }
+    __syncwarp();
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      int so = gr[warp_row0 + 8 + m];
+      if (so >= 0) {
+        y[static_cast<int64_t>(so) * n + n0 + lane] = smem.out[warp][m][lane];
+      }
+    }
+  }
+}
+
+// PP-1444 SM70 High-Occupancy Coalesced-SMEM Decode & N=64 Double-Buffered
+// Prefill Kernels (sm80 tile order, K = 4 or 5)
+// ============================================================================
+
+template <int K, int CB>
+__global__ void __launch_bounds__(kWarps * 32, 6)
+    exl3_gemv_smem_kernel(const uint32_t* __restrict__ trellis,
+                          const int* __restrict__ eid, const half* __restrict__ x,
+                          float* __restrict__ y, int k, int n,
+                          int ktiles_per_warp, int64_t expert_words, int S,
+                          int ktiles_total,
+                          const uint32_t* __restrict__ trellis2,
+                          const half* __restrict__ x2, float* __restrict__ y2) {
+  constexpr int kTW = 8 * K;
+  constexpr int kVec4 = (2 * kTW) / 4;  // 16 (K=4) or 20 (K=5) <= 32
+  int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  int s = blockIdx.y;
+  if (s >= S) {
+    s -= S;
+    trellis = trellis2;
+    x = x2;
+    y = y2;
+  }
+  const int e = eid[s];
+  if (e < 0) return;
+
+  const int n0 = blockIdx.x * 32;
+  const int q = (lane >> 2) & 3;
+  const int nw = 8 * q + (lane >> 4) * 4 + (lane & 3);
+  const int t = nw >> 4, c = nw & 15;
+  const int row = (lane >> 4) * 4 + (lane & 3);
+  const int tk0 = (static_cast<int>(blockIdx.z) * kWarps + warp) * ktiles_per_warp;
+  const uint32_t* tr = trellis + static_cast<int64_t>(e) * expert_words;
+  const half* xr = x + static_cast<int64_t>(s) * k;
+
+  Window<K, false> win(t, c);
+  const int base = win.ja[0] >= kTW ? (win.ja[0] - kTW) : win.ja[0];
+  const int t0 = win.ja[0] - base;
+  const int o0 = win.o[0] & 31;
+
+  __shared__ uint32_t s_tile[kWarps][2 * kTW];
+  float d[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  uint4 pref = (lane < kVec4 && ktiles_per_warp > 0)
+                   ? __ldg(reinterpret_cast<const uint4*>(
+                               strip_block(tr, n0, tk0, ktiles_total, kTW)) +
+                           lane)
+                   : make_uint4(0, 0, 0, 0);
+
+  for (int it = 0; it < ktiles_per_warp; ++it) {
+    if (lane < kVec4) {
+      reinterpret_cast<uint4*>(s_tile[warp])[lane] = pref;
+    }
+    if (it + 1 < ktiles_per_warp && lane < kVec4) {
+      pref = __ldg(reinterpret_cast<const uint4*>(
+                       strip_block(tr, n0, tk0 + it + 1, ktiles_total, kTW)) +
+                   lane);
+    }
+    __syncwarp();
+
+    const int off = (tk0 + it) * 16;
+    uint4 lo = (row == 0) ? *reinterpret_cast<const uint4*>(xr + off)
+                          : make_uint4(0, 0, 0, 0);
+    uint4 hi = (row == 0) ? *reinterpret_cast<const uint4*>(xr + off + 8)
+                          : make_uint4(0, 0, 0, 0);
+    const uint32_t xw[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    const uint32_t* sb = s_tile[warp] + t0;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      constexpr int kStep = 8 * K;
+      const int ml = (kStep * u) >> 5, ol = (kStep * u) & 31;
+      const int ou = o0 + ol;
+      int i0 = base + ml + (ou >= 32 ? 1 : 0);
+      if (i0 >= kTW) i0 -= kTW;
+      int i1 = i0 + 1;
+      if (i1 >= kTW) i1 = 0;
+      uint32_t b[2];
+      decode_run<K, 4, CB>(sb[i0], sb[i1], ou & 31, b);
+      uint32_t a[2] = {xw[u], xw[u + 4]};
+      mma884(d, a, b);
+    }
+    __syncwarp();
+  }
+
+  __shared__ float red[kWarps][32];
+  if (lane < 16 && !(lane & 1)) {
+    red[warp][8 * q + (lane & 2)] = d[0];
+    red[warp][8 * q + (lane & 2) + 1] = d[1];
+    red[warp][8 * q + 4 + (lane & 2)] = d[4];
+    red[warp][8 * q + 4 + (lane & 2) + 1] = d[5];
+  }
+  __syncthreads();
+  if (threadIdx.x < 32) {
+    float acc = 0.f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) acc += red[w][threadIdx.x];
+    const int64_t out_row = static_cast<int64_t>(blockIdx.z) * S + s;
+    y[out_row * n + n0 + threadIdx.x] = acc;
+  }
+}
+
+template <int K, int CB>
+__global__ void __launch_bounds__(kWarps * 32, 6)
+    exl3_gemv_grouped_smem_kernel(
+        const uint32_t* __restrict__ trellis, const int* __restrict__ gexp,
+        const int* __restrict__ rows, const half* __restrict__ x,
+        float* __restrict__ y, int k, int n, int ktiles_per_warp,
+        int64_t expert_words, int G, int S, int ktiles_total,
+        const uint32_t* __restrict__ trellis2, const half* __restrict__ x2,
+        float* __restrict__ y2) {
+  constexpr int kTW = 8 * K;
+  constexpr int kVec4 = (2 * kTW) / 4;
+  int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  int g = blockIdx.y;
+  if (g >= G) {
+    g -= G;
+    trellis = trellis2;
+    x = x2;
+    y = y2;
+  }
+  const int* gr = rows + static_cast<int64_t>(g) * 8;
+  const int e = gexp[g];
+  if (e < 0 || gr[0] < 0) return;
+
+  const int n0 = blockIdx.x * 32;
+  const int q = (lane >> 2) & 3;
+  const int nw = 8 * q + (lane >> 4) * 4 + (lane & 3);
+  const int t = nw >> 4, c = nw & 15;
+  const int row = (lane >> 4) * 4 + (lane & 3);
+  const int slot = gr[row];
+  const bool on = (slot >= 0);
+  const int tk0 = (static_cast<int>(blockIdx.z) * kWarps + warp) * ktiles_per_warp;
+  const uint32_t* tr = trellis + static_cast<int64_t>(e) * expert_words;
+  const half* xr = x + static_cast<int64_t>(on ? slot : 0) * k;
+
+  Window<K, false> win(t, c);
+  const int base = win.ja[0] >= kTW ? (win.ja[0] - kTW) : win.ja[0];
+  const int t0 = win.ja[0] - base;
+  const int o0 = win.o[0] & 31;
+
+  __shared__ union {
+    uint32_t tile[kWarps][2 * kTW];
+    float red[kWarps][8][32];
+  } smem;
+
+  float d[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  uint4 pref = (lane < kVec4 && ktiles_per_warp > 0)
+                   ? __ldg(reinterpret_cast<const uint4*>(
+                               strip_block(tr, n0, tk0, ktiles_total, kTW)) +
+                           lane)
+                   : make_uint4(0, 0, 0, 0);
+
+  for (int it = 0; it < ktiles_per_warp; ++it) {
+    if (lane < kVec4) {
+      reinterpret_cast<uint4*>(smem.tile[warp])[lane] = pref;
+    }
+    if (it + 1 < ktiles_per_warp && lane < kVec4) {
+      pref = __ldg(reinterpret_cast<const uint4*>(
+                       strip_block(tr, n0, tk0 + it + 1, ktiles_total, kTW)) +
+                   lane);
+    }
+    __syncwarp();
+
+    const int off = (tk0 + it) * 16;
+    uint4 lo = on ? *reinterpret_cast<const uint4*>(xr + off)
+                  : make_uint4(0, 0, 0, 0);
+    uint4 hi = on ? *reinterpret_cast<const uint4*>(xr + off + 8)
+                  : make_uint4(0, 0, 0, 0);
+    const uint32_t xw[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    const uint32_t* sb = smem.tile[warp] + t0;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      constexpr int kStep = 8 * K;
+      const int ml = (kStep * u) >> 5, ol = (kStep * u) & 31;
+      const int ou = o0 + ol;
+      int i0 = base + ml + (ou >= 32 ? 1 : 0);
+      if (i0 >= kTW) i0 -= kTW;
+      int i1 = i0 + 1;
+      if (i1 >= kTW) i1 = 0;
+      uint32_t b[2];
+      decode_run<K, 4, CB>(sb[i0], sb[i1], ou & 31, b);
+      uint32_t a[2] = {xw[u], xw[u + 4]};
+      mma884(d, a, b);
+    }
+    __syncwarp();
+  }
+
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    smem.red[warp][(lane & 1) + ((i >> 1) & 1) * 2 + (lane >= 16 ? 4 : 0)]
+            [8 * q + ((i >> 2) & 1) * 4 + (lane & 2) + (i & 1)] = d[i];
+  }
+  __syncthreads();
+  const int64_t z_off = static_cast<int64_t>(blockIdx.z) * S;
+  for (int e_idx = threadIdx.x; e_idx < 256; e_idx += kWarps * 32) {
+    int m = e_idx >> 5, nn = e_idx & 31;
+    int so = gr[m];
+    if (so < 0) continue;
+    float acc = 0.f;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) acc += smem.red[w][m][nn];
+    y[(z_off + so) * n + n0 + nn] = acc;
+  }
+}
+
+// Double-buffered N=64 wide-tile cooperative prefill kernel (8 warps = 256
+// threads, M=64, N=64). Halves activation DRAM reads vs N=32, uses coalesced
+// uint4 trellis loads, and overlaps decode+prefetch with MMA using 1 barrier
+// per 4 k-tiles.
+template <int K, int CB>
+__global__ void __launch_bounds__(256, 3) exl3_gemm_grouped_coop_n64_kernel(
+    const uint32_t* __restrict__ trellis, const int* __restrict__ gexp,
+    const int* __restrict__ rows, const half* __restrict__ x,
+    float* __restrict__ y, int k, int n, int64_t expert_words, int G, int S,
+    int ktiles_total, const uint32_t* __restrict__ trellis2,
+    const half* __restrict__ x2, float* __restrict__ y2) {
+  constexpr int kM = 64;
+  constexpr int kTW = 8 * K;
+  constexpr int kVec4 = (2 * kTW) / 4;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;  // 0..7
+  const int warp_n = warp >> 2;       // 0 or 1 (which 32-col strip)
+  const int warp_m = warp & 3;        // 0..3 (which 16-row slice)
+
+  int g = blockIdx.y;
+  if (g >= G) {
+    g -= G;
+    trellis = trellis2;
+    x = x2;
+    y = y2;
+  }
+  const int* gr = rows + static_cast<int64_t>(g) * kM;
+  const int e = gexp[g];
+  if (e < 0 || gr[0] < 0) return;
+
+  const int n0_base = blockIdx.x * 64;
+  const int n0 = n0_base + warp_n * 32;
+  const int q = (lane >> 2) & 3;
+  const int nw = 8 * q + (lane >> 4) * 4 + (lane & 3);
+  const int t = nw >> 4, c = nw & 15;
+  const int row = (lane >> 4) * 4 + (lane & 3);
+  const uint32_t* tr = trellis + static_cast<int64_t>(e) * expert_words;
+  Window<K, false> win(t, c);
+  const int base = win.ja[0] >= kTW ? (win.ja[0] - kTW) : win.ja[0];
+  const int t0 = win.ja[0] - base;
+  const int o0 = win.o[0] & 31;
+
+  const int warp_row0 = warp_m * 16;
+  const int slot0 = gr[warp_row0 + row];
+  const bool on0 = slot0 >= 0;
+  const half* xr0 = x + static_cast<int64_t>(on0 ? slot0 : 0) * k;
+  const int slot1 = gr[warp_row0 + 8 + row];
+  const bool on1 = slot1 >= 0;
+  const half* xr1 = x + static_cast<int64_t>(on1 ? slot1 : 0) * k;
+  const bool warp_has_row0 = (gr[warp_row0] >= 0);
+  const bool warp_has_row1 = (gr[warp_row0 + 8] >= 0);
+
+  float d0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float d1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+  __shared__ uint32_t s_tile[8][2 * kTW];
+  __shared__ union {
+    uint2 b[2][2][4][4][32];  // 16384 B: [buf][strip 0..1][k 0..3][u 0..3][lane]
+    float out[8][8][32];      // 8192 B: [warp 0..7][m 0..7][n 0..31]
+  } smem;
+
+  // Prologue: load & decode tk=0..3 into buf 0
+  uint4 pref = (lane < kVec4)
+                   ? __ldg(reinterpret_cast<const uint4*>(
+                               strip_block(tr, n0, warp_m, ktiles_total, kTW)) +
+                           lane)
+                   : make_uint4(0, 0, 0, 0);
+  if (lane < kVec4) reinterpret_cast<uint4*>(s_tile[warp])[lane] = pref;
+  if (4 < ktiles_total && lane < kVec4) {
+    pref = __ldg(reinterpret_cast<const uint4*>(
+                     strip_block(tr, n0, 4 + warp_m, ktiles_total, kTW)) +
+                 lane);
+  }
+  __syncwarp();
+  {
+    const uint32_t* sb = s_tile[warp] + t0;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      constexpr int kStep = 8 * K;
+      const int ml = (kStep * u) >> 5, ol = (kStep * u) & 31;
+      const int ou = o0 + ol;
+      int i0 = base + ml + (ou >= 32 ? 1 : 0);
+      if (i0 >= kTW) i0 -= kTW;
+      int i1 = i0 + 1;
+      if (i1 >= kTW) i1 = 0;
+      uint32_t bv[2];
+      decode_run<K, 4, CB>(sb[i0], sb[i1], ou & 31, bv);
+      smem.b[0][warp_n][warp_m][u][lane] = make_uint2(bv[0], bv[1]);
+    }
+  }
+  __syncthreads();
+
+  int buf = 0;
+  for (int tk = 0; tk < ktiles_total; tk += 4) {
+    const int next_tk = tk + 4;
+    const int next_buf = buf ^ 1;
+    // Decode next_tk into next_buf BEFORE MMA? Better: run MMA on buf first
+    // while pref for next_tk finishes landing from DRAM, then decode next_tk
+    // and issue pref for tk+8, then ONE __syncthreads()!
+    if (warp_has_row0) {
+#pragma unroll
+      for (int s_step = 0; s_step < 4; ++s_step) {
+        const int off = (tk + s_step) * 16;
+        uint4 lo0 = on0 ? *reinterpret_cast<const uint4*>(xr0 + off)
+                        : make_uint4(0, 0, 0, 0);
+        uint4 hi0 = on0 ? *reinterpret_cast<const uint4*>(xr0 + off + 8)
+                        : make_uint4(0, 0, 0, 0);
+        const uint32_t xw0[8] = {lo0.x, lo0.y, lo0.z, lo0.w,
+                                 hi0.x, hi0.y, hi0.z, hi0.w};
+        uint32_t xw1[8];
+        if (warp_has_row1) {
+          uint4 lo1 = on1 ? *reinterpret_cast<const uint4*>(xr1 + off)
+                          : make_uint4(0, 0, 0, 0);
+          uint4 hi1 = on1 ? *reinterpret_cast<const uint4*>(xr1 + off + 8)
+                          : make_uint4(0, 0, 0, 0);
+          xw1[0] = lo1.x; xw1[1] = lo1.y; xw1[2] = lo1.z; xw1[3] = lo1.w;
+          xw1[4] = hi1.x; xw1[5] = hi1.y; xw1[6] = hi1.z; xw1[7] = hi1.w;
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+          uint2 bv = smem.b[buf][warp_n][s_step][u][lane];
+          uint32_t b[2] = {bv.x, bv.y};
+          uint32_t a0[2] = {xw0[u], xw0[u + 4]};
+          mma884(d0, a0, b);
+          if (warp_has_row1) {
+            uint32_t a1[2] = {xw1[u], xw1[u + 4]};
+            mma884(d1, a1, b);
+          }
+        }
+      }
+    }
+
+    if (next_tk < ktiles_total) {
+      if (lane < kVec4) reinterpret_cast<uint4*>(s_tile[warp])[lane] = pref;
+      if (next_tk + 4 < ktiles_total && lane < kVec4) {
+        pref = __ldg(reinterpret_cast<const uint4*>(
+                         strip_block(tr, n0, next_tk + 4 + warp_m, ktiles_total,
+                                     kTW)) +
+                     lane);
+      }
+      __syncwarp();
+      const uint32_t* sb = s_tile[warp] + t0;
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        constexpr int kStep = 8 * K;
+        const int ml = (kStep * u) >> 5, ol = (kStep * u) & 31;
+        const int ou = o0 + ol;
+        int i0 = base + ml + (ou >= 32 ? 1 : 0);
+        if (i0 >= kTW) i0 -= kTW;
+        int i1 = i0 + 1;
+        if (i1 >= kTW) i1 = 0;
+        uint32_t bv[2];
+        decode_run<K, 4, CB>(sb[i0], sb[i1], ou & 31, bv);
+        smem.b[next_buf][warp_n][warp_m][u][lane] = make_uint2(bv[0], bv[1]);
+      }
+      __syncthreads();
+    }
+    buf = next_buf;
+  }
+
+  __syncthreads();
+  if (warp_has_row0) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      smem.out[warp][(lane & 1) + ((i >> 1) & 1) * 2 + (lane >= 16 ? 4 : 0)]
+              [8 * q + ((i >> 2) & 1) * 4 + (lane & 2) + (i & 1)] = d0[i];
+    }
+    __syncwarp();
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      int so = gr[warp_row0 + m];
+      if (so >= 0) {
+        y[static_cast<int64_t>(so) * n + n0 + lane] = smem.out[warp][m][lane];
+      }
+    }
+  }
+  if (warp_has_row1) {
+    __syncwarp();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      smem.out[warp][(lane & 1) + ((i >> 1) & 1) * 2 + (lane >= 16 ? 4 : 0)]
+              [8 * q + ((i >> 2) & 1) * 4 + (lane & 2) + (i & 1)] = d1[i];
+    }
+    __syncwarp();
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      int so = gr[warp_row0 + 8 + m];
+      if (so >= 0) {
+        y[static_cast<int64_t>(so) * n + n0 + lane] = smem.out[warp][m][lane];
+      }
+    }
+  }
+}
+
+// Fast EXL3 trellis-to-FP16 dequant kernel for prefill cuBLAS benchmarking.
+// Decodes selected experts from strip-major trellis into [E_sel, n, k] FP16
+// (row-major [n, k], so cuBLAS C = X @ W^T computes Y = X @ T).
+template <int K, int CB>
+__global__ void __launch_bounds__(128) exl3_dequant_fp16_kernel(
+    const uint32_t* __restrict__ trellis, const int* __restrict__ sel_experts,
+    half* __restrict__ out_w, int k, int n, int64_t expert_words,
+    int ktiles_total) {
+  constexpr int kTW = 8 * K;
+  constexpr int kVec4 = (2 * kTW) / 4;
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int n0 = blockIdx.x * 32;
+  const int ei = blockIdx.y;
+  const int e = sel_experts[ei];
+  if (e < 0) return;
+
+  // Each lane owns one column nw in 0..31 -> tile t = nw >> 4, col c = nw & 15
+  const int nw = lane;
+  const int t = nw >> 4, c = nw & 15;
+  Window<K, false> win(t, c);
+  const int base = win.ja[0] >= kTW ? (win.ja[0] - kTW) : win.ja[0];
+  const int t0 = win.ja[0] - base;
+  const int o0 = win.o[0] & 31;
+
+  const uint32_t* tr = trellis + static_cast<int64_t>(e) * expert_words;
+  half* w_out = out_w + static_cast<int64_t>(ei) * n * k +
+                static_cast<int64_t>(n0 + nw) * k;
+
+  __shared__ uint32_t s_tile[4][2 * kTW];
+  for (int tk = warp; tk < ktiles_total; tk += 4) {
+    if (lane < kVec4) {
+      reinterpret_cast<uint4*>(s_tile[warp])[lane] = __ldg(
+          reinterpret_cast<const uint4*>(
+              strip_block(tr, n0, tk, ktiles_total, kTW)) +
+          lane);
+    }
+    __syncwarp();
+    const uint32_t* sb = s_tile[warp] + t0;
+    uint32_t vals[8];  // 16 halfs for rows 0..15 of column nw
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      constexpr int kStep = 8 * K;
+      const int ml = (kStep * u) >> 5, ol = (kStep * u) & 31;
+      const int ou = o0 + ol;
+      int i0 = base + ml + (ou >= 32 ? 1 : 0);
+      if (i0 >= kTW) i0 -= kTW;
+      int i1 = i0 + 1;
+      if (i1 >= kTW) i1 = 0;
+      uint32_t bv[2];
+      decode_run<K, 4, CB>(sb[i0], sb[i1], ou & 31, bv);
+      // Run u holds rows (2u, 2u+1, 2u+8, 2u+9) -> bv[0]=(2u,2u+1), bv[1]=(2u+8,2u+9)
+      vals[u] = bv[0];
+      vals[u + 4] = bv[1];
+    }
+    __syncwarp();
+    uint4 lo = make_uint4(vals[0], vals[1], vals[2], vals[3]);
+    uint4 hi = make_uint4(vals[4], vals[5], vals[6], vals[7]);
+    *reinterpret_cast<uint4*>(w_out + tk * 16) = lo;
+    *reinterpret_cast<uint4*>(w_out + tk * 16 + 8) = hi;
+  }
+}
+
 // ---- mixed-K launches: per-expert bit widths in one launch ----
 // The experts of a launch live in one flat word buffer: expert e's strip-major
 // trellis starts at word offs[e] and has kbits[e] bits per weight. Every block
@@ -1006,6 +1616,58 @@ __global__ void exl3_post_kernel(const float* __restrict__ yd,
       make_float4(acc[0], acc[1], acc[2], acc[3]);
 }
 
+
+__global__ void exl3_pre_compact_kernel(
+    const half* __restrict__ x, const int* __restrict__ active_toks,
+    const int* __restrict__ active_eids, const half* __restrict__ suh,
+    half* __restrict__ out, int k, int S_act, const half* __restrict__ suh2,
+    half* __restrict__ out2) {
+  const int c = blockIdx.y;
+  const int e = active_eids[c];
+  if (e < 0) return;
+  const int o = glue_offset();
+  if (o >= k) return;
+  const int t = active_toks[c];
+  float x4[4], g[4], v[4];
+  load4h(x + static_cast<int64_t>(t) * k + o, x4);
+  load4h(suh + static_cast<int64_t>(e) * k + o, g);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] = x4[i] * g[i];
+  fwht128(v);
+  store4h(out + static_cast<int64_t>(c) * k + o, v);
+  if (out2 != nullptr) {
+    load4h(suh2 + static_cast<int64_t>(e) * k + o, g);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = x4[i] * g[i];
+    fwht128(v);
+    store4h(out2 + static_cast<int64_t>(c) * k + o, v);
+  }
+}
+
+__global__ void exl3_post_compact_kernel(
+    const float* __restrict__ yd, const int* __restrict__ slot_to_compact,
+    const int* __restrict__ eid, const float* __restrict__ w,
+    const half* __restrict__ svh_d, float* __restrict__ out, int n, int topk) {
+  const int t = blockIdx.y;
+  const int o = glue_offset();
+  if (o >= n) return;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int j = 0; j < topk; ++j) {
+    const int s = t * topk + j;
+    const int c = slot_to_compact[s];
+    if (c < 0) continue;
+    float4 a = *reinterpret_cast<const float4*>(yd + static_cast<int64_t>(c) * n + o);
+    float v[4] = {a.x, a.y, a.z, a.w}, sv[4];
+    fwht128(v);
+    load4h(svh_d + static_cast<int64_t>(eid[s]) * n + o, sv);
+    const float ww = w[s];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[i] += ww * v[i] * sv[i];
+  }
+  *reinterpret_cast<float4*>(out + static_cast<int64_t>(t) * n + o) =
+      make_float4(acc[0], acc[1], acc[2], acc[3]);
+}
+
 void check_cuda(const torch::Tensor& t, const char* name, at::ScalarType dtype,
                 int dim, const torch::Tensor& ref) {
   TORCH_CHECK(t.is_cuda() && t.device() == ref.device(), name,
@@ -1029,6 +1691,25 @@ std::tuple<int, int, int> trellis_dims(const torch::Tensor& trellis,
   return {k, n, K};
 }
 
+int g_exl3_smem_decode = -1;
+int g_exl3_coop_n64 = -1;
+
+inline bool use_exl3_smem_decode() {
+  if (g_exl3_smem_decode < 0) {
+    const char* e = std::getenv("VLLM_EXL3_SMEM_DECODE");
+    g_exl3_smem_decode = (e && std::atoi(e) == 0) ? 0 : 1;
+  }
+  return g_exl3_smem_decode != 0;
+}
+
+inline bool use_exl3_coop_n64() {
+  if (g_exl3_coop_n64 < 0) {
+    const char* e = std::getenv("VLLM_EXL3_COOP_N64");
+    g_exl3_coop_n64 = (e && std::atoi(e) == 0) ? 0 : 1;
+  }
+  return g_exl3_coop_n64 != 0;
+}
+
 template <bool kColMajor, int CB>
 void launch_gemv(int group_m, int K, dim3 grid, cudaStream_t stream,
                  const uint32_t* tr, const int* ids, const int* rows,
@@ -1037,13 +1718,36 @@ void launch_gemv(int group_m, int K, dim3 grid, cudaStream_t stream,
                  float* y2) {
   const int ktiles_total = k / 16;
   const int kt = ktiles_total / (kWarps * ksplit);
+  const bool smem_dec = use_exl3_smem_decode();
+  const bool coop_n64 = use_exl3_coop_n64();
 #define EXL3_LAUNCH(KK)                                                       \
-  if (group_m == 64) {                                                        \
+  if (group_m == 128) {                                                       \
     if constexpr (!kColMajor) {                                               \
-      exl3_gemm_grouped_coop_kernel<KK, CB, 2>                                \
-          <<<dim3(grid.x, grid.y, 1), kWarps * 32, 0, stream>>>(              \
-              tr, ids, rows, x, y, k, n, ew, count, S, ktiles_total, tr2, x2, \
-              y2);                                                            \
+      exl3_gemm_grouped_coop_m128_kernel<KK, CB>                              \
+          <<<dim3(grid.x, grid.y, 1), 256, 0, stream>>>(                      \
+              tr, ids, rows, x, y, k, n, ew, count, S, ktiles_total, tr2,     \
+              x2, y2);                                                        \
+    }                                                                         \
+  } else if (group_m == 64) {                                                        \
+    if constexpr (!kColMajor) {                                               \
+      if constexpr (KK >= 4) {                                                \
+        if (coop_n64 && (n % 64) == 0) {                                      \
+          exl3_gemm_grouped_coop_n64_kernel<KK, CB>                           \
+              <<<dim3(n / 64, grid.y, 1), 256, 0, stream>>>(                  \
+                  tr, ids, rows, x, y, k, n, ew, count, S, ktiles_total, tr2, \
+                  x2, y2);                                                    \
+        } else {                                                              \
+          exl3_gemm_grouped_coop_kernel<KK, CB, 2>                            \
+              <<<dim3(grid.x, grid.y, 1), kWarps * 32, 0, stream>>>(          \
+                  tr, ids, rows, x, y, k, n, ew, count, S, ktiles_total, tr2, \
+                  x2, y2);                                                    \
+        }                                                                     \
+      } else {                                                                \
+        exl3_gemm_grouped_coop_kernel<KK, CB, 2>                              \
+            <<<dim3(grid.x, grid.y, 1), kWarps * 32, 0, stream>>>(            \
+                tr, ids, rows, x, y, k, n, ew, count, S, ktiles_total, tr2,   \
+                x2, y2);                                                      \
+      }                                                                       \
     }                                                                         \
   } else if (group_m == 32) {                                                 \
     if constexpr (!kColMajor) {                                               \
@@ -1070,13 +1774,37 @@ void launch_gemv(int group_m, int K, dim3 grid, cudaStream_t stream,
                                            count, S, ktiles_total, tr2, x2,   \
                                            y2);                               \
   } else if (group_m == 8) {                                                  \
-    exl3_gemv_grouped_kernel<KK, kColMajor, CB>                               \
-        <<<grid, kWarps * 32, 0, stream>>>(tr, ids, rows, x, y, k, n, kt, ew, \
-                                           count, S, ktiles_total, tr2, x2,   \
-                                           y2);                               \
+    if constexpr (!kColMajor && KK >= 4) {                                    \
+      if (smem_dec) {                                                         \
+        exl3_gemv_grouped_smem_kernel<KK, CB>                                 \
+            <<<grid, kWarps * 32, 0, stream>>>(tr, ids, rows, x, y, k, n, kt, \
+                                               ew, count, S, ktiles_total,    \
+                                               tr2, x2, y2);                  \
+      } else {                                                                \
+        exl3_gemv_grouped_kernel<KK, kColMajor, CB>                           \
+            <<<grid, kWarps * 32, 0, stream>>>(tr, ids, rows, x, y, k, n, kt, \
+                                               ew, count, S, ktiles_total,    \
+                                               tr2, x2, y2);                  \
+      }                                                                       \
+    } else {                                                                  \
+      exl3_gemv_grouped_kernel<KK, kColMajor, CB>                             \
+          <<<grid, kWarps * 32, 0, stream>>>(tr, ids, rows, x, y, k, n, kt,   \
+                                             ew, count, S, ktiles_total, tr2, \
+                                             x2, y2);                         \
+    }                                                                         \
   } else {                                                                    \
-    exl3_gemv_kernel<KK, kColMajor, CB><<<grid, kWarps * 32, 0, stream>>>(    \
-        tr, ids, x, y, k, n, kt, ew, count, ktiles_total, tr2, x2, y2);       \
+    if constexpr (!kColMajor && KK >= 4) {                                    \
+      if (smem_dec) {                                                         \
+        exl3_gemv_smem_kernel<KK, CB><<<grid, kWarps * 32, 0, stream>>>(      \
+            tr, ids, x, y, k, n, kt, ew, count, ktiles_total, tr2, x2, y2);   \
+      } else {                                                                \
+        exl3_gemv_kernel<KK, kColMajor, CB><<<grid, kWarps * 32, 0, stream>>>(\
+            tr, ids, x, y, k, n, kt, ew, count, ktiles_total, tr2, x2, y2);   \
+      }                                                                       \
+    } else {                                                                  \
+      exl3_gemv_kernel<KK, kColMajor, CB><<<grid, kWarps * 32, 0, stream>>>(  \
+          tr, ids, x, y, k, n, kt, ew, count, ktiles_total, tr2, x2, y2);     \
+    }                                                                         \
   }
   if (K == 2) {
     EXL3_LAUNCH(2)
@@ -1194,7 +1922,7 @@ void exl3_moe_gemv_out(torch::Tensor y, std::optional<torch::Tensor> y2,
   if (group_rows.has_value()) {
     check_cuda(*group_rows, "group_rows", at::kInt, 2, x);
     group_m = static_cast<int>(group_rows->size(1));
-    TORCH_CHECK(group_m == 8 || group_m == 16 || group_m == 32 || group_m == 64,
+    TORCH_CHECK(group_m == 8 || group_m == 16 || group_m == 32 || group_m == 64 || group_m == 128,
                 "gemv: group_rows width must be 8, 16, 32, or 64");
     TORCH_CHECK(!(group_m == 64 && (colmajor || ksplit != 1 || ((k / 16) & 3) != 0)),
                 "gemv: group_m=64 requires sm80 tile order, ksplit=1, and k%64==0");
@@ -1508,7 +2236,7 @@ void exl3_moe_group_out(torch::Tensor gexp, torch::Tensor rows,
   const int G = static_cast<int>(gexp.size(0));
   const int M = static_cast<int>(rows.size(1));
   TORCH_CHECK(E > 0 && E <= 1024, "exl3_moe_group_out: num_experts out of range");
-  TORCH_CHECK(M == 8 || M == 16 || M == 32 || M == 64,
+  TORCH_CHECK(M == 8 || M == 16 || M == 32 || M == 64 || M == 128,
               "exl3_moe_group_out: group width must be 8, 16, 32, or 64");
   TORCH_CHECK(rows.size(0) == G, "exl3_moe_group_out: rows shape mismatch");
   TORCH_CHECK(G >= S / M + std::min(E, S),
@@ -1520,5 +2248,106 @@ void exl3_moe_group_out(torch::Tensor gexp, torch::Tensor rows,
   exl3_group_slots_det_kernel<<<1, 256, smem_bytes, stream>>>(
       topk_ids.data_ptr<int>(), S, E, G, M, gexp.data_ptr<int>(),
       rows.data_ptr<int>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+
+void exl3_moe_set_kernel_flags(int64_t smem_decode, int64_t coop_n64) {
+  g_exl3_smem_decode = static_cast<int>(smem_decode);
+  g_exl3_coop_n64 = static_cast<int>(coop_n64);
+}
+
+void exl3_moe_pre_compact_out(torch::Tensor out,
+                              std::optional<torch::Tensor> out2,
+                              torch::Tensor x, torch::Tensor active_toks,
+                              torch::Tensor active_eids, torch::Tensor suh,
+                              std::optional<torch::Tensor> suh2) {
+  check_cuda(x, "x", at::kHalf, 2, x);
+  check_cuda(active_toks, "active_toks", at::kInt, 1, x);
+  check_cuda(active_eids, "active_eids", at::kInt, 1, x);
+  check_cuda(out, "out", at::kHalf, 2, x);
+  check_cuda(suh, "suh", at::kHalf, 2, x);
+  TORCH_CHECK(out2.has_value() == suh2.has_value());
+  const int k = static_cast<int>(x.size(1));
+  const int S_act = static_cast<int>(active_toks.size(0));
+  TORCH_CHECK(active_eids.size(0) == S_act && out.size(0) >= S_act &&
+              out.size(1) == k && suh.size(1) == k);
+  if (out2) {
+    check_cuda(*out2, "out2", at::kHalf, 2, x);
+    check_cuda(*suh2, "suh2", at::kHalf, 2, x);
+  }
+  if (S_act == 0) return;
+  TORCH_CHECK(S_act <= kMaxGridY);
+  const at::cuda::OptionalCUDAGuard guard(x.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  exl3_pre_compact_kernel<<<dim3(glue_blocks(k), S_act), kGlueWarps * 32, 0,
+                            stream>>>(
+      reinterpret_cast<const half*>(x.data_ptr<at::Half>()),
+      active_toks.data_ptr<int>(), active_eids.data_ptr<int>(),
+      reinterpret_cast<const half*>(suh.data_ptr<at::Half>()),
+      reinterpret_cast<half*>(out.data_ptr<at::Half>()), k, S_act,
+      out2 ? reinterpret_cast<const half*>(suh2->data_ptr<at::Half>()) : nullptr,
+      out2 ? reinterpret_cast<half*>(out2->data_ptr<at::Half>()) : nullptr);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void exl3_moe_post_compact_out(torch::Tensor out, torch::Tensor yd,
+                               torch::Tensor slot_to_compact,
+                               torch::Tensor topk_ids,
+                               torch::Tensor topk_weights, torch::Tensor svh) {
+  check_cuda(out, "out", at::kFloat, 2, yd);
+  check_cuda(yd, "yd", at::kFloat, 2, yd);
+  check_cuda(slot_to_compact, "slot_to_compact", at::kInt, 1, yd);
+  check_cuda(topk_ids, "topk_ids", at::kInt, 2, yd);
+  check_cuda(topk_weights, "topk_weights", at::kFloat, 2, yd);
+  check_cuda(svh, "svh", at::kHalf, 2, yd);
+  const int T = static_cast<int>(out.size(0));
+  const int n = static_cast<int>(out.size(1));
+  const int topk = static_cast<int>(topk_ids.size(1));
+  if (T == 0) return;
+  const at::cuda::OptionalCUDAGuard guard(yd.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  exl3_post_compact_kernel<<<dim3(glue_blocks(n), T), kGlueWarps * 32, 0,
+                             stream>>>(
+      yd.data_ptr<float>(), slot_to_compact.data_ptr<int>(),
+      topk_ids.data_ptr<int>(), topk_weights.data_ptr<float>(),
+      reinterpret_cast<const half*>(svh.data_ptr<at::Half>()),
+      out.data_ptr<float>(), n, topk);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void exl3_moe_dequant_fp16_out(torch::Tensor out_w, torch::Tensor trellis,
+                               torch::Tensor sel_experts, int64_t codebook) {
+  check_cuda(out_w, "out_w", at::kHalf, 3, trellis);
+  check_cuda(sel_experts, "sel_experts", at::kInt, 1, trellis);
+  const auto [k, n, K] = trellis_dims(trellis, trellis);
+  const int E_sel = static_cast<int>(sel_experts.size(0));
+  TORCH_CHECK(out_w.size(0) == E_sel && out_w.size(1) == n && out_w.size(2) == k);
+  if (E_sel == 0) return;
+  const int64_t ew = trellis.stride(0) / 2;
+  const int ktiles_total = k / 16;
+  const uint32_t* tr =
+      reinterpret_cast<const uint32_t*>(trellis.data_ptr<int16_t>());
+  half* wp = reinterpret_cast<half*>(out_w.data_ptr<at::Half>());
+  const at::cuda::OptionalCUDAGuard guard(trellis.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  dim3 grid(n / 32, E_sel);
+  if (K == 5) {
+    if (codebook == kCodebookMul1)
+      exl3_dequant_fp16_kernel<5, kCodebookMul1><<<grid, 128, 0, stream>>>(
+          tr, sel_experts.data_ptr<int>(), wp, k, n, ew, ktiles_total);
+    else
+      exl3_dequant_fp16_kernel<5, kCodebookMcg><<<grid, 128, 0, stream>>>(
+          tr, sel_experts.data_ptr<int>(), wp, k, n, ew, ktiles_total);
+  } else if (K == 4) {
+    if (codebook == kCodebookMul1)
+      exl3_dequant_fp16_kernel<4, kCodebookMul1><<<grid, 128, 0, stream>>>(
+          tr, sel_experts.data_ptr<int>(), wp, k, n, ew, ktiles_total);
+    else
+      exl3_dequant_fp16_kernel<4, kCodebookMcg><<<grid, 128, 0, stream>>>(
+          tr, sel_experts.data_ptr<int>(), wp, k, n, ew, ktiles_total);
+  } else {
+    TORCH_CHECK(false, "exl3_moe_dequant_fp16_out: K must be 4 or 5");
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

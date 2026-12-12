@@ -413,11 +413,14 @@ GROUP_MIN_TOKENS = int(os.environ.get("VLLM_EXL3_GROUP_MIN_TOKENS", "16"))
 PREFILL_GROUP_M16_MIN_TOKENS = int(os.environ.get("VLLM_EXL3_M16_MIN_TOKENS", "512"))
 PREFILL_GROUP_M32_MIN_TOKENS = int(os.environ.get("VLLM_EXL3_M32_MIN_TOKENS", "999999"))
 PREFILL_GROUP_M64_MIN_TOKENS = int(os.environ.get("VLLM_EXL3_M64_MIN_TOKENS", "999999"))
+PREFILL_GROUP_M128_MIN_TOKENS = int(os.environ.get("VLLM_EXL3_M128_MIN_TOKENS", "999999"))
+PREFILL_GROUP_M128_MAX_TOKENS = int(os.environ.get("VLLM_EXL3_M128_MAX_TOKENS", "6144"))
 DECODE_KSPLIT_W13 = int(os.environ.get("VLLM_EXL3_DECODE_KSPLIT_W13", "2"))
 DECODE_KSPLIT_W2 = int(os.environ.get("VLLM_EXL3_DECODE_KSPLIT_W2", "1"))
 DECODE_KSPLIT_MAX_TOKENS = int(os.environ.get("VLLM_EXL3_KSPLIT_MAX_TOKENS", "48"))
 MAX_WORKSPACE_CHUNK_TOKENS = int(os.environ.get("VLLM_EXL3_CHUNK_TOKENS", "1024"))
-_DECODE_WS_MAX_TOKENS = 64
+_DECODE_WS_MAX_TOKENS = int(os.environ.get("VLLM_EXL3_DECODE_WS_MAX_TOKENS", "192"))
+COMPACT_PREFILL = os.environ.get("VLLM_EXL3_COMPACT_PREFILL", "1") != "0"
 _DECODE_WS_CACHE: dict[tuple[int, int, int, int, int, int], dict[str, torch.Tensor]] = {}
 
 
@@ -597,8 +600,10 @@ def exl3_moe_forward(
         ops.exl3_moe_post_out(out, yd, topk_ids, topk_weights, w2_svh, ksplit_w2)
         return out
 
-    # Eager prefill path: select multi-tile group size M=64 / M=32 / M=16 / M=8
-    if T >= PREFILL_GROUP_M64_MIN_TOKENS and not colmajor:
+    # Eager prefill path: select multi-tile group size M=128 / M=64 / M=32 / M=16 / M=8
+    if PREFILL_GROUP_M128_MIN_TOKENS <= T <= PREFILL_GROUP_M128_MAX_TOKENS and not colmajor:
+        group_m = 128
+    elif T >= PREFILL_GROUP_M64_MIN_TOKENS and not colmajor:
         group_m = 64
     elif T >= PREFILL_GROUP_M32_MIN_TOKENS:
         group_m = 32
@@ -608,6 +613,88 @@ def exl3_moe_forward(
         group_m = 8
     else:
         group_m = 0
+
+    if (
+        COMPACT_PREFILL
+        and x.is_cuda
+        and not torch.cuda.is_current_stream_capturing()
+        and hasattr(torch.ops._C, "exl3_moe_pre_compact_out")
+        and hasattr(torch.ops._C, "exl3_moe_post_compact_out")
+    ):
+        flat_ids = topk_ids.reshape(-1)
+        active_slots = torch.nonzero(flat_ids >= 0, as_tuple=False).squeeze(-1)
+        S_act = int(active_slots.numel())
+        if S_act == 0:
+            return torch.zeros(T, H, **f32)
+        if S_act > 65535 and T > 1:
+            half_t = T // 2
+            return torch.cat(
+                [
+                    exl3_moe_forward(
+                        x[:half_t],
+                        topk_ids[:half_t],
+                        topk_weights[:half_t],
+                        w13_trellis,
+                        w13_suh,
+                        w13_svh,
+                        w2_trellis,
+                        w2_suh,
+                        w2_svh,
+                        colmajor=colmajor,
+                        codebook=codebook,
+                    ),
+                    exl3_moe_forward(
+                        x[half_t:],
+                        topk_ids[half_t:],
+                        topk_weights[half_t:],
+                        w13_trellis,
+                        w13_suh,
+                        w13_svh,
+                        w2_trellis,
+                        w2_suh,
+                        w2_svh,
+                        colmajor=colmajor,
+                        codebook=codebook,
+                    ),
+                ],
+                dim=0,
+            )
+        active_slots_i32 = active_slots.to(torch.int32)
+        active_eids = flat_ids.index_select(0, active_slots).to(torch.int32).contiguous()
+        active_toks = torch.div(active_slots_i32, topk, rounding_mode="trunc").contiguous()
+        slot_to_compact = torch.full((S,), -1, dtype=torch.int32, device=x.device)
+        slot_to_compact.index_copy_(
+            0, active_slots, torch.arange(S_act, dtype=torch.int32, device=x.device)
+        )
+        xg, xu = torch.empty(S_act, H, **f16), torch.empty(S_act, H, **f16)
+        torch.ops._C.exl3_moe_pre_compact_out(
+            xg, xu, x, active_toks, active_eids, w13_suh[0], w13_suh[1]
+        )
+        if group_m > 0:
+            gexp, rows = exl3_group_slots(active_eids, E, group_m)
+        else:
+            gexp, rows = active_eids, None
+        yg, yu = torch.empty(S_act, inter, **f32), torch.empty(S_act, inter, **f32)
+        ops.exl3_moe_gemv_out(
+            yg, yu, xg, xu, w13_trellis[0], w13_trellis[1], gexp, rows, colmajor, codebook
+        )
+        del xg, xu
+        hd = torch.empty(S_act, inter, **f16)
+        ops.exl3_moe_mid_out(
+            hd, yg, yu, active_eids.view(S_act, 1), w13_svh[0], w13_svh[1], w2_suh
+        )
+        del yg, yu
+        yd = torch.empty(S_act, H, **f32)
+        ops.exl3_moe_gemv_out(
+            yd, None, hd, None, w2_trellis, None, gexp, rows, colmajor, codebook
+        )
+        del hd
+        out = torch.empty(T, H, **f32)
+        torch.ops._C.exl3_moe_post_compact_out(
+            out, yd, slot_to_compact, topk_ids, topk_weights, w2_svh
+        )
+        del yd
+        return out
 
     xg, xu = torch.empty(S, H, **f16), torch.empty(S, H, **f16)
     ops.exl3_moe_pre_out(xg, xu, x, topk_ids, w13_suh[0], w13_suh[1])
@@ -837,8 +924,12 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             # rank does not own become -1; the kernels skip them and the
             # runner all-reduces the per-rank partial sums.
             ids = self._local_expert_ids[ids.long()]
-        # Each launch covers 2 * tokens * topk grid rows (gate + up fused).
-        chunk = min(self.MAX_GRID_Y // (2 * ids.shape[1]), MAX_WORKSPACE_CHUNK_TOKENS)
+        # Each ungrouped launch covers 2 * tokens * topk grid rows; grouped compact
+        # prefill uses grid_y = 2 * G << 65535 and splits if S_act > 65535.
+        if COMPACT_PREFILL and num_tokens >= GROUP_MIN_TOKENS:
+            chunk = MAX_WORKSPACE_CHUNK_TOKENS
+        else:
+            chunk = min(self.MAX_GRID_Y // (2 * ids.shape[1]), MAX_WORKSPACE_CHUNK_TOKENS)
         if num_tokens <= chunk:
             return self._forward(layer, x, ids, w).to(x.dtype)
         out = torch.empty_like(x)

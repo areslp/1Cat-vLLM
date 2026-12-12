@@ -32,6 +32,10 @@ _HC_COUNT = 4
 _HC_DIM = 2560
 _HC_RANK = 320
 _HC_HIDDEN = _HC_COUNT * _HC_DIM
+_PP1444_HC_FUSED = os.environ.get("VLLM_PP1444_HC_FUSED", "0") == "1"
+_PP1444_HC_MAX_M = int(os.environ.get("VLLM_PP1444_HC_MAX_M", "64"))
+_PP1444_HC_INPLACE_PACK = os.environ.get("VLLM_PP1444_HC_INPLACE_PACK", "0") == "1"
+_PP1444_HC_UNPACK_SCRATCH: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def _mtp_batch_runtime_contract(vllm_config=None) -> bool:
@@ -98,11 +102,24 @@ def _prepare_hc_batch_weight(layer: nn.Module) -> None:
         and ops.supports_sm70_qwen38_hc_replicated()
     ):
         rank = None
+    packed = _pack_hc_batch_weight(weight, layer._sm70_qwen38_hc_batch_role, rank)
     layer.register_buffer(
         "_sm70_qwen38_hc_batch_packed",
-        _pack_hc_batch_weight(weight, layer._sm70_qwen38_hc_batch_role, rank),
+        packed,
         persistent=False,
     )
+    if (
+        _PP1444_HC_INPLACE_PACK
+        and rank is None
+        and hasattr(torch.ops._C, "pp1444_hc_replicated_mma_out")
+        and hasattr(torch.ops._C, "pp1444_hc_unpack_down_out")
+        and hasattr(torch.ops._C, "pp1444_hc_unpack_up_out")
+    ):
+        layer._pp1444_hc_inplace_packed = True
+        layer.weight = nn.Parameter(
+            torch.empty((0,), dtype=weight.dtype, device=weight.device),
+            requires_grad=False,
+        )
 
 
 def _batch_runtime_ok(x, packed_down, packed_up, concurrent_batch=False) -> bool:
@@ -454,6 +471,55 @@ def _qwen38_sm70_fp16_fused_hc(
         )
         assert result is not None
         return result
+    if (
+        _PP1444_HC_INPLACE_PACK
+        and packed_down is not None
+        and packed_up is not None
+        and packed_down.shape == (11, 640, 2, 32, 8)
+        and packed_up.shape == (320, 20, 2, 4, 8, 8)
+        and x.is_cuda
+        and x.dtype == torch.float16
+        and x.shape[-1] == _HC_HIDDEN
+        and hasattr(torch.ops._C, "pp1444_hc_replicated_mma_out")
+    ):
+        x2d = x.reshape(-1, _HC_HIDDEN).contiguous()
+        m = x2d.shape[0]
+        if (
+            1 <= m <= 192
+            and not envs.VLLM_BATCH_INVARIANT
+            and not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
+            and not torch.backends.cuda.matmul.allow_fp16_accumulation
+            and x2d.data_ptr() % 16 == 0
+        ):
+            partials = x2d.new_empty((20, m, 352), dtype=torch.float32)
+            lora, block, injection = (x2d.new_empty((m, n)) for n in (320, 2560, 4))
+            torch.ops._C.pp1444_hc_replicated_mma_out(
+                x2d, packed_down, packed_up, partials, lora, block, injection
+            )
+            logger.info_once(
+                "SM70 zero-VRAM in-place packed MMA884 HC enabled (PP1444, M=1..192)."
+            )
+            return block.reshape(*x.shape[:-1], _HC_DIM), injection.reshape(*x.shape[:-1], _HC_COUNT)
+        # Prefill or fallback: unpack into single shared 13.4 MB scratch buffer (~20us/layer, diff=0.0)
+        if down_weight.numel() == 0 or up_weight.numel() == 0:
+            scratch = _PP1444_HC_UNPACK_SCRATCH.get(x.device)
+            if scratch is None:
+                scratch = (
+                    torch.empty((336, _HC_HIDDEN), dtype=torch.float16, device=x.device),
+                    torch.empty((_HC_HIDDEN, _HC_RANK), dtype=torch.float16, device=x.device),
+                )
+                _PP1444_HC_UNPACK_SCRATCH[x.device] = scratch
+            dw_buf, uw_buf = scratch
+            torch.ops._C.pp1444_hc_unpack_down_out(packed_down, dw_buf)
+            torch.ops._C.pp1444_hc_unpack_up_out(packed_up, uw_buf)
+            down_and_injection = torch.nn.functional.linear(x2d, dw_buf)
+            lora = torch.ops.vllm.qwen4_exp_hc_silu(
+                down_and_injection[..., :_HC_RANK], _HC_COUNT
+            )
+            injection = down_and_injection[..., _HC_RANK : _HC_RANK + _HC_COUNT]
+            gate = torch.nn.functional.linear(lora, uw_buf)
+            block = torch.ops.vllm.qwen4_exp_hc_gate_mix(x2d, gate, _HC_COUNT)
+            return block.reshape(*x.shape[:-1], _HC_DIM), injection.reshape(*x.shape[:-1], _HC_COUNT)
     if _replicated_runtime_ok(x, packed_down, packed_up, concurrent_batch):
         from vllm import _custom_ops as ops
 
@@ -531,6 +597,37 @@ def _qwen38_sm70_fp16_fused_hc(
                 "SM70 TP4 local batch HC unavailable: packaged local operators "
                 "missing; retaining dense HC projections."
             )
+    if (
+        _PP1444_HC_FUSED
+        and not envs.VLLM_BATCH_INVARIANT
+        and x.ndim == 2
+        and 1 <= x.shape[0] <= _PP1444_HC_MAX_M
+        and x.shape[1] == _HC_HIDDEN
+        and x.dtype == torch.float16
+        and x.is_cuda
+        and x.is_contiguous()
+        and down_weight.is_cuda
+        and up_weight.is_cuda
+        and down_weight.dtype == torch.float16
+        and up_weight.dtype == torch.float16
+        and down_weight.is_contiguous()
+        and up_weight.is_contiguous()
+        and down_weight.shape == (_HC_RANK + _HC_COUNT + 12, _HC_HIDDEN)
+        and up_weight.shape == (_HC_HIDDEN, _HC_RANK)
+        and hasattr(torch.ops._C, "pp1444_hc_down_silu_out")
+        and hasattr(torch.ops._C, "pp1444_hc_up_gate_mix_out")
+    ):
+        m = x.shape[0]
+        lora = x.new_empty((m, _HC_RANK))
+        injection = x.new_empty((m, _HC_COUNT))
+        block = x.new_empty((m, _HC_DIM))
+        torch.ops._C.pp1444_hc_down_silu_out(x, down_weight, lora, injection)
+        torch.ops._C.pp1444_hc_up_gate_mix_out(lora, up_weight, x, block)
+        logger.info_once(
+            "SM70 zero-VRAM row-major fused HC enabled (PP1444, max_m=%d).",
+            _PP1444_HC_MAX_M,
+        )
+        return block, injection
     if not _runtime_ok(x, down_weight, up_weight):
         # Preserve the ordinary projection and FP16 materialization boundaries
         # for prefill and any unsupported runtime shape. This fallback lives
@@ -692,7 +789,10 @@ def maybe_apply_qwen38_sm70_fp16_fused_hc(
     x: torch.Tensor,
     enabled: bool,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    if not enabled or not use_sm70_decode_graph_semantics():
+    inplace_packed = getattr(down_layer, "_pp1444_hc_inplace_packed", False) and getattr(
+        up_layer, "_pp1444_hc_inplace_packed", False
+    )
+    if not enabled or (not inplace_packed and not use_sm70_decode_graph_semantics()):
         return None
     # LoRA wrappers and quantized methods must retain their own forward path.
     # Enabling unrelated FP16 projections must never bypass adapter updates.
@@ -709,10 +809,13 @@ def maybe_apply_qwen38_sm70_fp16_fused_hc(
         return None
     if down_weight.dtype != torch.float16 or up_weight.dtype != torch.float16:
         return None
-    if down_weight.shape != (
-        _HC_RANK + _HC_COUNT + 12,
-        _HC_HIDDEN,
-    ) or up_weight.shape != (_HC_HIDDEN, _HC_RANK):
+    inplace_packed = getattr(down_layer, "_pp1444_hc_inplace_packed", False) and getattr(
+        up_layer, "_pp1444_hc_inplace_packed", False
+    )
+    if not inplace_packed and (
+        down_weight.shape != (_HC_RANK + _HC_COUNT + 12, _HC_HIDDEN)
+        or up_weight.shape != (_HC_HIDDEN, _HC_RANK)
+    ):
         return None
     return torch.ops.vllm.qwen38_sm70_fp16_fused_hc(
         x,
@@ -891,6 +994,7 @@ def enable_qwen38_sm70_fp16_fused_hc(
             getattr(config.model_config, "quantization", None) == "exl3"
             and getattr(config.kernel_config, "hc_weight_storage", None) != "sharded"
             and os.environ.get("VLLM_EXL3_ENABLE_HC_BATCH_PACK", "0") != "1"
+            and not _PP1444_HC_INPLACE_PACK
         )
         if tp4 and not skip_exl3_dup_hc and (
             concurrent_batch
