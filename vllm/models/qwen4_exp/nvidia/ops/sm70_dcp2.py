@@ -169,9 +169,12 @@ class Sm70Dcp2Runtime:
             paths, src=dist.get_global_rank(group, 0), group=group
         )
         with torch.accelerator.device_index(local_dev):
-            self._host_handle = torch.ops._C.dcp2_host_open(
-                paths[0], self.dcp_rank, DCP2_HOST_MAX_M
-            )
+            for r in range(2):
+                if self.dcp_rank == r:
+                    self._host_handle = torch.ops._C.dcp2_host_open(
+                        paths[0], self.dcp_rank, DCP2_HOST_MAX_M
+                    )
+                dist.barrier(group=group)
             self.gathered_q = torch.empty(
                 (DCP2_HOST_MAX_M, 2 * DCP2_H_LOCAL, DCP2_DIM),
                 dtype=torch.float16,
