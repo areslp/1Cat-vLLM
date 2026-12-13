@@ -55,7 +55,7 @@ g++ "$OBJ_DIR/host_reduce.o" "${LINK_FLAGS[@]}" -o "$OUT_LIB/libhost_reduce4.so"
 
 echo "[3/6] Compiling hc_packed_mma_sm70.cu ..."
 nvcc "${COMMON[@]}" -Xcompiler "-fPIC -O3" \
-  -c "$REPO/csrc/sm70_turbomind/ops/hc_packed_mma_sm70.cu" -o "$OBJ_DIR/hc_packed_mma_sm70.o" \
+  -DVLLM_PP1444_STANDALONE_SO -c "$REPO/csrc/sm70_turbomind/ops/hc_packed_mma_sm70.cu" -o "$OBJ_DIR/hc_packed_mma_sm70.o" \
   2> "$OBJ_DIR/hc_packed_mma_ptxas.log"
 g++ "$OBJ_DIR/hc_packed_mma_sm70.o" "${LINK_FLAGS[@]}" -o "$OUT_LIB/libpp1444_hc_mma.so"
 
@@ -66,16 +66,19 @@ nvcc "${COMMON[@]}" -DVLLM_PP1444_DENSE_V2_OVERLAY -Xcompiler "-fPIC -O3" \
 nvcc "${COMMON[@]}" -Xcompiler "-fPIC -O3" \
   -c "$REPO/csrc/sm70_turbomind/ops/gdn_verify_sm70.cu" -o "$OBJ_DIR/gdn_verify.o" \
   2> "$OBJ_DIR/gdn_verify_ptxas.log"
-g++ "$OBJ_DIR/qwen38_dense_v2.o" "$OBJ_DIR/gdn_verify.o" "${LINK_FLAGS[@]}" \
+nvcc "${COMMON[@]}" -DVLLM_PP1444_PLE_V2_OVERLAY -Xcompiler "-fPIC -O3" \
+  -c "$REPO/csrc/sm70_turbomind/ops/qwen38_ple_spec_sm70.cu" -o "$OBJ_DIR/qwen38_ple_v2.o" \
+  2> "$OBJ_DIR/ple_v2_ptxas.log"
+g++ "$OBJ_DIR/qwen38_dense_v2.o" "$OBJ_DIR/gdn_verify.o" "$OBJ_DIR/qwen38_ple_v2.o" "${LINK_FLAGS[@]}" \
   -o "$OUT_LIB/libpp1444_sm70_dense.so"
 
 echo "[5/6] Compiling hc_fused_sm70.cu + exl3_cublas_prefill.cu + host_reduce_dma.cu ..."
 nvcc "${COMMON[@]}" -Xcompiler "-fPIC -O3" \
-  -c "$REPO/csrc/sm70_turbomind/ops/hc_fused_sm70.cu" -o "$OBJ_DIR/hc_fused_sm70.o"
+  -DVLLM_PP1444_STANDALONE_SO -c "$REPO/csrc/sm70_turbomind/ops/hc_fused_sm70.cu" -o "$OBJ_DIR/hc_fused_sm70.o"
 nvcc "${COMMON[@]}" -Xcompiler "-fPIC -O3" \
-  -c "$REPO/csrc/sm70_turbomind/ops/exl3_cublas_prefill.cu" -o "$OBJ_DIR/exl3_cublas_prefill.o"
+  -DVLLM_PP1444_STANDALONE_SO -c "$REPO/csrc/sm70_turbomind/ops/exl3_cublas_prefill.cu" -o "$OBJ_DIR/exl3_cublas_prefill.o"
 nvcc "${COMMON[@]}" -Xcompiler "-fPIC -O3 -mavx2 -mf16c -pthread" \
-  -c "$REPO/csrc/host_reduce_dma.cu" -o "$OBJ_DIR/host_reduce_dma.o"
+  -DVLLM_PP1444_STANDALONE_SO -c "$REPO/csrc/host_reduce_dma.cu" -o "$OBJ_DIR/host_reduce_dma.o"
 g++ "$OBJ_DIR/hc_fused_sm70.o" "$OBJ_DIR/exl3_cublas_prefill.o" "$OBJ_DIR/host_reduce_dma.o" \
   "${LINK_FLAGS[@]}" -o "$OUT_LIB/libpp1444_r2_ops.so"
 

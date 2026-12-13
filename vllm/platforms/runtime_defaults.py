@@ -219,6 +219,12 @@ def _sm70_mtp_cudagraph_capture_sizes(
     request_sizes = {
         size for size in _SM70_MTP_CUDAGRAPH_REQUEST_SIZES if size <= max_graph_reqs
     }
+    extra_reqs_env = os.environ.get("VLLM_PP1444_EXTRA_CG_REQS", "")
+    if extra_reqs_env:
+        for tok in extra_reqs_env.split(","):
+            tok = tok.strip()
+            if tok.isdigit() and 1 <= int(tok) <= max_graph_reqs:
+                request_sizes.add(int(tok))
     request_sizes.add(max_graph_reqs)
     return [decode_query_len * size for size in sorted(request_sizes)]
 
@@ -234,6 +240,12 @@ def _sm70_speculative_cudagraph_capture_sizes(
     request_sizes = {
         size for size in _SM70_MTP_CUDAGRAPH_REQUEST_SIZES if size <= max_graph_reqs
     }
+    extra_reqs_env = os.environ.get("VLLM_PP1444_EXTRA_CG_REQS", "")
+    if extra_reqs_env:
+        for tok in extra_reqs_env.split(","):
+            tok = tok.strip()
+            if tok.isdigit() and 1 <= int(tok) <= max_graph_reqs:
+                request_sizes.add(int(tok))
     request_sizes.add(max_graph_reqs)
     verifier_sizes = [decode_query_len * size for size in request_sizes]
     return sorted(

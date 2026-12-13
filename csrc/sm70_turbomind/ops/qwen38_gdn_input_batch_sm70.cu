@@ -1553,7 +1553,7 @@ void dense_batch(torch::Tensor output, torch::Tensor x, torch::Tensor weight) {
     else if (m <= 40)
       launch_out(std::integral_constant<int, 5>{}, 1);
     else
-      launch_out(std::integral_constant<int, 4>{}, 2);
+      launch_out(std::integral_constant<int, 4>{}, (m + 31) / 32);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -1679,7 +1679,7 @@ void qsa_input_batch(torch::Tensor qkv, torch::Tensor idx_qk, torch::Tensor x,
 
 void router_batch(torch::Tensor output, torch::Tensor x, torch::Tensor packed) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(0) >= 2 &&
-                  x.size(0) <= 64 && x.size(1) == 2560,
+                  x.size(0) <= 256 && x.size(1) == 2560,
               "SM70 batch router requires M2..64, K2560");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* props = at::cuda::getCurrentDeviceProperties();
@@ -1785,7 +1785,7 @@ void shared_up_batch_fp32(torch::Tensor output, torch::Tensor partial,
 void shared_gate_mul(torch::Tensor output, torch::Tensor logits,
                      torch::Tensor source) {
   TORCH_CHECK(source.is_cuda() && source.dim() == 2 && source.size(0) >= 2 &&
-                  source.size(0) <= 64 && source.size(1) == 2560,
+                  source.size(0) <= 256 && source.size(1) == 2560,
               "Shared gate epilogue requires M2..64, N2560");
   const c10::cuda::CUDAGuard guard(source.device());
   const auto* props = at::cuda::getCurrentDeviceProperties();
@@ -1808,7 +1808,7 @@ void shared_gate_mul(torch::Tensor output, torch::Tensor logits,
 void shared_gate_dot_mul(torch::Tensor inout, torch::Tensor x,
                          torch::Tensor gate_w) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(0) >= 1 &&
-                  x.size(0) <= 64 && x.size(1) == 2560,
+                  x.size(0) <= 256 && x.size(1) == 2560,
               "Shared gate dot+mul requires M1..64, K2560");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* props = at::cuda::getCurrentDeviceProperties();
@@ -1906,8 +1906,8 @@ void gdn_input_mtp_batch(torch::Tensor qkv, torch::Tensor z, torch::Tensor b,
                          torch::Tensor a, torch::Tensor x, torch::Tensor qw,
                          torch::Tensor bw) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(1) == 2560 &&
-                  x.size(0) >= 2 && x.size(0) <= 64,
-              "Qwen3.8 MTP batched GDN requires CUDA [2..64, 2560] input");
+                  x.size(0) >= 2 && x.size(0) <= 256,
+              "Qwen3.8 MTP batched GDN requires CUDA [2..256, 2560] input");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* properties = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(properties->major == 7 && properties->minor == 0,
@@ -1958,15 +1958,15 @@ void gdn_input_mtp_batch(torch::Tensor qkv, torch::Tensor z, torch::Tensor b,
   else if (m <= 40)
     launch(std::integral_constant<int, 5>{}, 1);
   else
-    launch(std::integral_constant<int, 4>{}, 2);
+    launch(std::integral_constant<int, 4>{}, (m + 31) / 32);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void qsa_input_mtp_batch(torch::Tensor qkv, torch::Tensor idx_qk,
                          torch::Tensor x, torch::Tensor qw, torch::Tensor iw) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(1) == 2560 &&
-                  x.size(0) >= 2 && x.size(0) <= 64,
-              "Qwen3.8 MTP batched QSA requires CUDA [2..64, 2560] input");
+                  x.size(0) >= 2 && x.size(0) <= 256,
+              "Qwen3.8 MTP batched QSA requires CUDA [2..256, 2560] input");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* properties = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(properties->major == 7 && properties->minor == 0,
@@ -2011,7 +2011,7 @@ void qsa_input_mtp_batch(torch::Tensor qkv, torch::Tensor idx_qk,
   else if (m <= 40)
     launch(std::integral_constant<int, 5>{}, 1);
   else
-    launch(std::integral_constant<int, 4>{}, 2);
+    launch(std::integral_constant<int, 4>{}, (m + 31) / 32);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

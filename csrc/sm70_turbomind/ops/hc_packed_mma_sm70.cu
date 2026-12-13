@@ -351,6 +351,316 @@ static int* get_hc_down_counters(int device, int need) {
   return ptrs[device];
 }
 
+
+// Multi-warp single-pass SMEM-shared HC Down MMA:
+// kWarps warps share ONE HBM weight load via 2KB double-buffered SMEM.
+// Each warp computes kM8*8 rows (kM8=3 => 24 rows/warp: 2w=48 rows, 4w=96 rows in 1 pass!).
+template <int kWarps, int kM8>
+__global__ __launch_bounds__(kWarps * 32, 4) void pp1444_hc_down_mma_mw_kernel(
+    const half* __restrict__ x, const half* __restrict__ packed,
+    float* __restrict__ partials, int rows) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int tile = blockIdx.x;
+  const int group_base = (blockIdx.y * kWarps + warp) * kM8;
+  const int split = blockIdx.z;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int quad = (lane >> 2) & 3;
+  const int col = quad * 8 + r;
+  const half* w = packed + static_cast<size_t>(tile) * 10240 * 32;
+
+  __shared__ uint4 s_w[2][kWarps][64];  // [buf][k_sub 0..kWarps-1][0..31 lo, 32..63 hi]
+
+  float accum[kM8][8];
+#pragma unroll
+  for (int p = 0; p < kM8; ++p)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) accum[p][i] = 0.0f;
+
+  const int kg_start = split * 32;
+  // Preload first kWarps k-groups cooperatively (each warp loads 1 k-group)
+  {
+    const int kg = kg_start + warp;
+    s_w[0][warp][col] = __ldcs(reinterpret_cast<const uint4*>(w + (kg * 64 + col) * 8));
+    s_w[0][warp][32 + col] = __ldcs(reinterpret_cast<const uint4*>(w + (kg * 64 + 32 + col) * 8));
+  }
+  __syncthreads();
+
+  int buf = 0;
+  for (int g = 0; g < 32; g += kWarps) {
+    const int next_g = g + kWarps;
+    const int next_buf = buf ^ 1;
+    if (next_g < 32) {
+      const int kg = kg_start + next_g + warp;
+      s_w[next_buf][warp][col] = __ldcs(reinterpret_cast<const uint4*>(w + (kg * 64 + col) * 8));
+      s_w[next_buf][warp][32 + col] = __ldcs(reinterpret_cast<const uint4*>(w + (kg * 64 + 32 + col) * 8));
+    }
+#pragma unroll
+    for (int ks = 0; ks < kWarps; ++ks) {
+      const int kg = kg_start + g + ks;
+      const uint4 lo = s_w[buf][ks][col];
+      const uint4 hi = s_w[buf][ks][32 + col];
+#pragma unroll
+      for (int p = 0; p < kM8; ++p) {
+        const int row = (group_base + p) * 8 + r;
+        uint4 a = make_uint4(0, 0, 0, 0), b = a;
+        if (row < rows) {
+          const half* input = x + static_cast<size_t>(row) * 10240 + kg * 16;
+          a = __ldg(reinterpret_cast<const uint4*>(input));
+          b = __ldg(reinterpret_cast<const uint4*>(input + 8));
+        }
+        mma884(accum[p], a.x, a.y, lo.x, lo.y);
+        mma884(accum[p], a.z, a.w, lo.z, lo.w);
+        mma884(accum[p], b.x, b.y, hi.x, hi.y);
+        mma884(accum[p], b.z, b.w, hi.z, hi.w);
+      }
+    }
+    __syncthreads();
+    buf = next_buf;
+  }
+
+#pragma unroll
+  for (int p = 0; p < kM8; ++p) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int row =
+          (group_base + p) * 8 + ((i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1));
+      const int n = tile * 32 + quad * 8 +
+                    ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+      if (row < rows) {
+        partials[(static_cast<size_t>(split) * rows + row) * 352 + n] =
+            accum[p][i];
+      }
+    }
+  }
+}
+
+// Multi-warp single-pass SMEM-shared HC Up + Sigmoid + GateMix MMA:
+// kWarps=2 (48 rows) or kWarps=4 (96 rows) in ONE pass over packed_up weights!
+// Note: 20 k-groups is divisible by both 2 and 4.
+template <int kWarps, int kM8>
+__global__ __launch_bounds__(kWarps * 32, 4) void pp1444_hc_up_mma_mw_kernel(
+    const half* __restrict__ lora, const half* __restrict__ packed,
+    const half* __restrict__ branches, half* __restrict__ out, int rows) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int tile = blockIdx.x;
+  const int group_base = (blockIdx.y * kWarps + warp) * kM8;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int branch = (lane >> 2) & 3;
+  const int col = branch * 8 + r;
+  const half* w = packed + static_cast<size_t>(tile) * 320 * 32;
+
+  __shared__ uint4 s_w[2][kWarps][64];
+
+  float accum[kM8][8];
+#pragma unroll
+  for (int p = 0; p < kM8; ++p)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) accum[p][i] = 0.0f;
+
+  {
+    const int g = warp;
+    s_w[0][warp][col] = __ldcs(reinterpret_cast<const uint4*>(w + (g * 64 + col) * 8));
+    s_w[0][warp][32 + col] = __ldcs(reinterpret_cast<const uint4*>(w + (g * 64 + 32 + col) * 8));
+  }
+  __syncthreads();
+
+  int buf = 0;
+  for (int g = 0; g < 20; g += kWarps) {
+    const int next_g = g + kWarps;
+    const int next_buf = buf ^ 1;
+    if (next_g < 20) {
+      const int gn = next_g + warp;
+      s_w[next_buf][warp][col] = __ldcs(reinterpret_cast<const uint4*>(w + (gn * 64 + col) * 8));
+      s_w[next_buf][warp][32 + col] = __ldcs(reinterpret_cast<const uint4*>(w + (gn * 64 + 32 + col) * 8));
+    }
+#pragma unroll
+    for (int ks = 0; ks < kWarps; ++ks) {
+      const int gk = g + ks;
+      const uint4 lo = s_w[buf][ks][col];
+      const uint4 hi = s_w[buf][ks][32 + col];
+#pragma unroll
+      for (int p = 0; p < kM8; ++p) {
+        const int row = (group_base + p) * 8 + r;
+        uint4 a = make_uint4(0, 0, 0, 0), b = a;
+        if (row < rows) {
+          const half* x = lora + static_cast<size_t>(row) * 320 + gk * 16;
+          a = __ldg(reinterpret_cast<const uint4*>(x));
+          b = __ldg(reinterpret_cast<const uint4*>(x + 8));
+        }
+        mma884(accum[p], a.x, a.y, lo.x, lo.y);
+        mma884(accum[p], a.z, a.w, lo.z, lo.w);
+        mma884(accum[p], b.x, b.y, hi.x, hi.y);
+        mma884(accum[p], b.z, b.w, hi.z, hi.w);
+      }
+    }
+    __syncthreads();
+    buf = next_buf;
+  }
+
+#pragma unroll
+  for (int p = 0; p < kM8; ++p) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int row =
+          (group_base + p) * 8 + ((i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1));
+      const int h =
+          tile * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+      const half gate = __float2half_rn(accum[p][i]);
+      const float gate_f = __half2float(gate);
+      float v = 0.0f;
+      if (row < rows) {
+        v = __half2float(
+            branches[static_cast<size_t>(row) * 10240 + branch * 2560 + h]);
+      }
+      const float s = sigmoid_exact(gate_f);
+      float mixed = 0.0f;
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const int src = (lane & ~12) | (b << 2);
+        const float gs = __shfl_sync(0xffffffffu, s, src);
+        const float xv = __shfl_sync(0xffffffffu, v, src);
+        mixed = fmaf(gs, xv, mixed);
+      }
+      if (branch == 0 && row < rows) {
+        out[static_cast<size_t>(row) * 2560 + h] =
+            __float2half_rn(div_full(mixed, 4.0f));
+      }
+    }
+  }
+}
+
+// Vectorized 320-thread uint4 (8 FP16/thread = 2560 exact!) HC Combine + RMSNorm:
+// Replaces Triton _hc_combine_norm_kernel (84.65 ms in 8K prefill + 0.89 ms/st C8).
+// Exact FP16 combine rounding boundary before RMSNorm.
+template <bool kWShared>
+__global__ __launch_bounds__(320, 4) void pp1444_hc_combine_norm_2560_kernel(
+    const half* __restrict__ res, int64_t stride_res,
+    const half* __restrict__ blk, int64_t stride_blk,
+    const half* __restrict__ inj, int64_t stride_inj,
+    const half* __restrict__ w,
+    half* __restrict__ out, int64_t stride_out,
+    half* __restrict__ y, int64_t stride_y,
+    float eps) {
+  const int row = blockIdx.x;
+  const int stream = blockIdx.y;
+  const int tid = threadIdx.x;  // 0..319, each handles 8 halfs -> 2560 exact!
+  const int warp = tid >> 5;    // 0..9
+  const int lane = tid & 31;
+
+  const size_t stream_off = static_cast<size_t>(stream) * 2560;
+  const uint4 r_vec = *reinterpret_cast<const uint4*>(
+      res + static_cast<size_t>(row) * stride_res + stream_off + tid * 8);
+  const uint4 b_vec = __ldg(reinterpret_cast<const uint4*>(
+      blk + static_cast<size_t>(row) * stride_blk + tid * 8));
+  const uint4 w_vec = __ldg(reinterpret_cast<const uint4*>(
+      w + (kWShared ? 0 : stream_off) + tid * 8));
+  const float inj_raw = __half2float(inj[static_cast<size_t>(row) * stride_inj + stream]);
+  const float inj_scale = 2.0f * sigmoid_exact(inj_raw * 0.25f);
+
+  const half2* rh = reinterpret_cast<const half2*>(&r_vec);
+  const half2* bh = reinterpret_cast<const half2*>(&b_vec);
+  const half2* wh = reinterpret_cast<const half2*>(&w_vec);
+  uint4 out_vec;
+  half2* oh = reinterpret_cast<half2*>(&out_vec);
+  float of[8];
+  float local_sq = 0.0f;
+
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float2 rf = __half22float2(rh[i]);
+    float2 bf = __half22float2(bh[i]);
+    half h0 = __float2half_rn(fmaf(bf.x, inj_scale, rf.x));
+    half h1 = __float2half_rn(fmaf(bf.y, inj_scale, rf.y));
+    oh[i] = __halves2half2(h0, h1);
+    float f0 = __half2float(h0);
+    float f1 = __half2float(h1);
+    of[2 * i] = f0;
+    of[2 * i + 1] = f1;
+    local_sq = fmaf(f0, f0, local_sq);
+    local_sq = fmaf(f1, f1, local_sq);
+  }
+  *reinterpret_cast<uint4*>(
+      out + static_cast<size_t>(row) * stride_out + stream_off + tid * 8) = out_vec;
+
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_sq += __shfl_xor_sync(0xffffffffu, local_sq, off);
+  }
+  __shared__ float s_warp[10];
+  if (lane == 0) s_warp[warp] = local_sq;
+  __syncthreads();
+  float sum_sq = 0.0f;
+  if (warp == 0) {
+    sum_sq = (lane < 10) ? s_warp[lane] : 0.0f;
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+      sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
+    }
+    if (lane == 0) s_warp[0] = rsqrtf(sum_sq * (1.0f / 2560.0f) + eps);
+  }
+  __syncthreads();
+  const float rrms = s_warp[0];
+
+  uint4 y_vec;
+  half2* yh = reinterpret_cast<half2*>(&y_vec);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float2 wf = __half22float2(wh[i]);
+    float y0 = of[2 * i] * rrms;
+    y0 = fmaf(y0, wf.x, y0);
+    float y1 = of[2 * i + 1] * rrms;
+    y1 = fmaf(y1, wf.y, y1);
+    yh[i] = __floats2half2_rn(y0, y1);
+  }
+  *reinterpret_cast<uint4*>(
+      y + static_cast<size_t>(row) * stride_y + stream_off + tid * 8) = y_vec;
+}
+
+// Vectorized 320-thread uint4 (8 FP16/thread = 2560 exact!) HC GateMix (HC=4):
+// Replaces Triton _hc_gate_mix_kernel (52.45 ms in 8K prefill).
+__global__ __launch_bounds__(320, 4) void pp1444_hc_gate_mix_2560_kernel(
+    const half* __restrict__ x, int64_t stride_x,
+    const half* __restrict__ g, int64_t stride_g,
+    half* __restrict__ y, int64_t stride_y) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;  // 0..319
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  const half* xr = x + static_cast<size_t>(row) * stride_x + tid * 8;
+  const half* gr = g + static_cast<size_t>(row) * stride_g + tid * 8;
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    const uint4 xv = *reinterpret_cast<const uint4*>(xr + s * 2560);
+    const uint4 gv = *reinterpret_cast<const uint4*>(gr + s * 2560);
+    const half2* xh = reinterpret_cast<const half2*>(&xv);
+    const half2* gh = reinterpret_cast<const half2*>(&gv);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float2 xf = __half22float2(xh[i]);
+      float2 gf = __half22float2(gh[i]);
+      acc[2 * i] = fmaf(sigmoid_exact(gf.x), xf.x, acc[2 * i]);
+      acc[2 * i + 1] = fmaf(sigmoid_exact(gf.y), xf.y, acc[2 * i + 1]);
+    }
+  }
+  uint4 yv;
+  half2* yh = reinterpret_cast<half2*>(&yv);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    yh[i] = __floats2half2_rn(acc[2 * i] * 0.25f, acc[2 * i + 1] * 0.25f);
+  }
+  *reinterpret_cast<uint4*>(y + static_cast<size_t>(row) * stride_y + tid * 8) = yv;
+}
+
+static int g_hc_mw = -1;
+static inline bool use_hc_mw() {
+  if (g_hc_mw < 0) {
+    const char* env = std::getenv("VLLM_PP1444_HC_MW");
+    g_hc_mw = (env && env[0] == '0') ? 0 : 1;
+  }
+  return g_hc_mw != 0;
+}
+
 static inline bool use_hc_down_fused() {
   static int flag = -1;
   if (flag < 0) {
@@ -403,6 +713,17 @@ void pp1444_hc_replicated_mma_out(torch::Tensor input, torch::Tensor packed_down
       pp1444_hc_down_reduce_kernel<<<(m * 324 + 127) / 128, 128, 0, stream>>>(pp, lp, ip, m);
     }
     pp1444_hc_up_mma_kernel<2><<<dim3(320, 1), 32, 0, stream>>>(lp, up, xp, op, m);
+  } else if (m > 24 && use_hc_mw()) {
+    if (m <= 48) {
+      pp1444_hc_down_mma_mw_kernel<2, 3><<<dim3(11, 1, 20), 64, 0, stream>>>(xp, dp, pp, m);
+      pp1444_hc_down_reduce_kernel<<<(m * 324 + 127) / 128, 128, 0, stream>>>(pp, lp, ip, m);
+      pp1444_hc_up_mma_mw_kernel<2, 3><<<dim3(320, 1), 64, 0, stream>>>(lp, up, xp, op, m);
+    } else {
+      const int gy = (m + 95) / 96;
+      pp1444_hc_down_mma_mw_kernel<4, 3><<<dim3(11, gy, 20), 128, 0, stream>>>(xp, dp, pp, m);
+      pp1444_hc_down_reduce_kernel<<<(m * 324 + 127) / 128, 128, 0, stream>>>(pp, lp, ip, m);
+      pp1444_hc_up_mma_mw_kernel<4, 3><<<dim3(320, gy), 128, 0, stream>>>(lp, up, xp, op, m);
+    }
   } else if (m % 24 == 0 || m > 32) {
     const int gy = (m + 23) / 24;
     if (fused_down && cnt_ptr) {
@@ -451,7 +772,83 @@ void pp1444_hc_unpack_up_out(torch::Tensor packed_up, torch::Tensor w_up) {
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void pp1444_hc_combine_norm_out(torch::Tensor residual,
+                                torch::Tensor block_output,
+                                torch::Tensor injection_logits,
+                                torch::Tensor norm_weight,
+                                torch::Tensor out, torch::Tensor y,
+                                double eps) {
+  const c10::cuda::CUDAGuard guard(residual.device());
+  const int rows = static_cast<int>(residual.size(0));
+  if (rows == 0) return;
+  TORCH_CHECK(residual.dim() == 2 && residual.size(1) == 10240 &&
+              block_output.sizes() == at::IntArrayRef({rows, 2560}) &&
+              injection_logits.sizes() == at::IntArrayRef({rows, 4}) &&
+              out.sizes() == residual.sizes() && y.sizes() == residual.sizes() &&
+              residual.dtype() == torch::kHalf && block_output.dtype() == torch::kHalf &&
+              injection_logits.dtype() == torch::kHalf && norm_weight.dtype() == torch::kHalf &&
+              out.dtype() == torch::kHalf && y.dtype() == torch::kHalf &&
+              residual.stride(1) == 1 && block_output.stride(1) == 1 &&
+              injection_logits.stride(1) == 1 && out.stride(1) == 1 &&
+              y.stride(1) == 1 && norm_weight.is_contiguous());
+  const bool w_shared = (norm_weight.numel() == 2560);
+  TORCH_CHECK(w_shared || norm_weight.numel() == 10240);
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  dim3 grid(rows, 4);
+  if (w_shared) {
+    pp1444_hc_combine_norm_2560_kernel<true><<<grid, 320, 0, stream>>>(
+        reinterpret_cast<const half*>(residual.data_ptr()), residual.stride(0),
+        reinterpret_cast<const half*>(block_output.data_ptr()), block_output.stride(0),
+        reinterpret_cast<const half*>(injection_logits.data_ptr()), injection_logits.stride(0),
+        reinterpret_cast<const half*>(norm_weight.data_ptr()),
+        reinterpret_cast<half*>(out.data_ptr()), out.stride(0),
+        reinterpret_cast<half*>(y.data_ptr()), y.stride(0),
+        static_cast<float>(eps));
+  } else {
+    pp1444_hc_combine_norm_2560_kernel<false><<<grid, 320, 0, stream>>>(
+        reinterpret_cast<const half*>(residual.data_ptr()), residual.stride(0),
+        reinterpret_cast<const half*>(block_output.data_ptr()), block_output.stride(0),
+        reinterpret_cast<const half*>(injection_logits.data_ptr()), injection_logits.stride(0),
+        reinterpret_cast<const half*>(norm_weight.data_ptr()),
+        reinterpret_cast<half*>(out.data_ptr()), out.stride(0),
+        reinterpret_cast<half*>(y.data_ptr()), y.stride(0),
+        static_cast<float>(eps));
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void pp1444_hc_gate_mix_out(torch::Tensor x, torch::Tensor gate,
+                            torch::Tensor out) {
+  const c10::cuda::CUDAGuard guard(x.device());
+  const int rows = static_cast<int>(x.size(0));
+  if (rows == 0) return;
+  TORCH_CHECK(x.dim() == 2 && x.size(1) == 10240 &&
+              gate.sizes() == x.sizes() &&
+              out.sizes() == at::IntArrayRef({rows, 2560}) &&
+              x.dtype() == torch::kHalf && gate.dtype() == torch::kHalf &&
+              out.dtype() == torch::kHalf &&
+              x.stride(1) == 1 && gate.stride(1) == 1 && out.stride(1) == 1);
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  pp1444_hc_gate_mix_2560_kernel<<<rows, 320, 0, stream>>>(
+      reinterpret_cast<const half*>(x.data_ptr()), x.stride(0),
+      reinterpret_cast<const half*>(gate.data_ptr()), gate.stride(0),
+      reinterpret_cast<half*>(out.data_ptr()), out.stride(0));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void pp1444_hc_set_mw(int64_t enabled) {
+  // Helper for microbench toggling multi-warp mode at runtime
+  g_hc_mw = enabled ? 1 : 0;
+}
+
 }  // namespace
+
+void pp1444_hc_replicated_mma_out_entry(torch::Tensor input, torch::Tensor packed_down,
+                                        torch::Tensor packed_up, torch::Tensor partials,
+                                        torch::Tensor lora, torch::Tensor output,
+                                        torch::Tensor injection) {
+  pp1444_hc_replicated_mma_out(input, packed_down, packed_up, partials, lora, output, injection);
+}
 
 TORCH_LIBRARY_FRAGMENT(_C, ops) {
   ops.def(
@@ -464,4 +861,13 @@ TORCH_LIBRARY_FRAGMENT(_C, ops) {
   ops.impl("pp1444_hc_unpack_down_out", torch::kCUDA, &pp1444_hc_unpack_down_out);
   ops.def("pp1444_hc_unpack_up_out(Tensor packed_up, Tensor(a!) w_up) -> ()");
   ops.impl("pp1444_hc_unpack_up_out", torch::kCUDA, &pp1444_hc_unpack_up_out);
+  ops.def(
+      "pp1444_hc_combine_norm_out(Tensor residual, Tensor block_output, "
+      "Tensor injection_logits, Tensor norm_weight, Tensor(a!) out, "
+      "Tensor(b!) y, float eps) -> ()");
+  ops.impl("pp1444_hc_combine_norm_out", torch::kCUDA, &pp1444_hc_combine_norm_out);
+  ops.def("pp1444_hc_gate_mix_out(Tensor x, Tensor gate, Tensor(a!) out) -> ()");
+  ops.impl("pp1444_hc_gate_mix_out", torch::kCUDA, &pp1444_hc_gate_mix_out);
+  ops.def("pp1444_hc_set_mw(int enabled) -> ()", &pp1444_hc_set_mw);
 }
+

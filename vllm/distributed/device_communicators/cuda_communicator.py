@@ -490,6 +490,14 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
         return super().all_gather(input_, dim)
 
+    def all_reduce_on_stream(
+        self, input_: torch.Tensor, out_tensor: torch.Tensor, stream: torch.cuda.Stream
+    ) -> torch.Tensor | None:
+        pynccl_comm = self.pynccl_comm
+        if pynccl_comm is None or pynccl_comm.disabled:
+            return None
+        return pynccl_comm.all_reduce(input_, out_tensor=out_tensor, stream=stream)
+
     def all_reduce(self, input_):
         ring_out = self.ring_comm.all_reduce(input_)
         if ring_out is not None:

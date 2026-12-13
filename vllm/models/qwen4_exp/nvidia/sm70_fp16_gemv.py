@@ -33,6 +33,9 @@ from vllm.utils.torch_utils import direct_register_custom_op
 logger = init_logger(__name__)
 
 _PP1444_DENSE_V2 = os.environ.get("VLLM_PP1444_DENSE_V2", "1") != "0"
+_PP1444_GDN_QSA_MAX_M = int(os.environ.get("VLLM_PP1444_GDN_QSA_MAX_M", "64"))
+_PP1444_DENSE_OUT_MAX_M = int(os.environ.get("VLLM_PP1444_DENSE_OUT_MAX_M", "16"))
+_PP1444_SHARED_MAX_M = int(os.environ.get("VLLM_PP1444_SHARED_MAX_M", "64"))
 
 
 def _sm70_c_op(name: str):
@@ -348,12 +351,8 @@ def _router_batch_storage(weight: torch.Tensor, storage: str) -> torch.Tensor:
 
 
 def _verify_rows(rows: int) -> bool:
-    """Speculative verification batches up to 64 rows (MTP4..MTP7, c=1..8).
-
-    The router and shared-expert batch kernels compute rows independently, so
-    one launch covers every request with per-row results unchanged.
-    """
-    return 2 <= rows <= 64
+    """Speculative verification batches up to _PP1444_SHARED_MAX_M rows."""
+    return 2 <= rows <= _PP1444_SHARED_MAX_M
 
 
 def _batch_rows_ok(rows: int) -> bool:
@@ -415,7 +414,7 @@ def _qwen38_sm70_shared_up(
         and not envs.VLLM_BATCH_INVARIANT
         and not torch.backends.cuda.matmul.allow_fp16_accumulation
         and x.ndim == 2
-        and 2 <= x.shape[0] <= 64
+        and 2 <= x.shape[0] <= _PP1444_SHARED_MAX_M
         and x.shape[1] == 2560
         and x.is_cuda
         and x.dtype == torch.float16
@@ -544,7 +543,7 @@ def _qwen38_sm70_shared_down_gated(
     if (
         batch_allowed
         and aligned_ok
-        and 2 <= m <= 64
+        and 2 <= m <= _PP1444_SHARED_MAX_M
         and down_out.is_contiguous()
         and down_out.data_ptr() % 16 == 0
         and hasattr(torch.ops._C, "qwen38_shared_gate_dot_mul_sm70_out")
@@ -734,7 +733,7 @@ def _can_use_dense_batch(x: torch.Tensor, weight: torch.Tensor, role: str) -> bo
         and role.endswith((_GDN_OUT_SUFFIX, _QSA_OUT_SUFFIX))
         and wshape == (2560, 1536)
     )
-    limit = 16 if mtp_out else _dense_batch_limit(role, wshape)
+    limit = _PP1444_DENSE_OUT_MAX_M if mtp_out else _dense_batch_limit(role, wshape)
     return bool(
         layer_policy().batch_fastpath
         and not envs.VLLM_BATCH_INVARIANT
@@ -784,7 +783,7 @@ def _pack_qsa_input_weight(weight: torch.Tensor) -> torch.Tensor:
 
 
 def _can_use_packed_gdn_input(x, packed_qkvz, packed_ba) -> bool:
-    max_rows = 64 if _mtp_active() else _GDN_BATCH_ROWS
+    max_rows = _PP1444_GDN_QSA_MAX_M if _mtp_active() else _GDN_BATCH_ROWS
     return bool(
         projection_policy().value("input_batch")
         and layer_policy().batch_fastpath
@@ -815,7 +814,7 @@ def _can_use_packed_gdn_input(x, packed_qkvz, packed_ba) -> bool:
 
 
 def _can_use_packed_qsa_input(x, packed_qkv, packed_idx) -> bool:
-    max_rows = 64 if _mtp_active() else _GDN_BATCH_ROWS
+    max_rows = _PP1444_GDN_QSA_MAX_M if _mtp_active() else _GDN_BATCH_ROWS
     return bool(
         layer_policy().batch_fastpath
         and not envs.VLLM_BATCH_INVARIANT

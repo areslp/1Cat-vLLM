@@ -18,13 +18,16 @@ def _load_pp1444_in_tree_libs() -> None:
     lib_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "_sm70_pp1444")
     if not os.path.isdir(lib_dir):
         return
-    for fname in (
-        "libexl3_moe_sm70.so",
-        "libhost_reduce4.so",
-        "libpp1444_sm70_dense.so",
-        "libpp1444_hc_mma.so",
-        "libpp1444_r2_ops.so",
+    force_overlay = os.environ.get("VLLM_PP1444_FORCE_OVERLAY") == "1"
+    for fname, probe_ops in (
+        ("libexl3_moe_sm70.so", ("exl3_moe_set_kernel_flags",)),
+        ("libhost_reduce4.so", ("host_reduce4_allgather_out",)),
+        ("libpp1444_sm70_dense.so", ("qwen38_dense_batch_sm70_v2_out", "sm70_qsa_localize_dcp_out")),
+        ("libpp1444_hc_mma.so", ("pp1444_hc_combine_norm_out", "pp1444_hc_replicated_mma_out")),
+        ("libpp1444_r2_ops.so", ("pp1444_hc_down_silu_out", "exl3_moe_cublas_grouped_out")),
     ):
+        if not force_overlay and any(hasattr(torch.ops._C, op) for op in probe_ops):
+            continue
         fpath = os.path.join(lib_dir, fname)
         if os.path.isfile(fpath):
             torch.ops.load_library(fpath)
@@ -887,5 +890,49 @@ if hasattr(torch.ops._C, "qwen38_shared_down_gated_sm70_v2_out"):
         act_out: torch.Tensor,
         down_weight: torch.Tensor,
         gate_weight: torch.Tensor,
+    ) -> None:
+        return None
+
+
+if hasattr(torch.ops._C, "qwen38_ple_spec_sm70_v2_out"):
+
+    @register_fake("_C::qwen38_ple_spec_sm70_v2_out")
+    def _qwen38_ple_spec_sm70_v2_out_fake(
+        output: torch.Tensor,
+        state: torch.Tensor,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        ids: torch.Tensor,
+        starts: torch.Tensor,
+        accepted: torch.Tensor,
+    ) -> None:
+        return None
+
+
+if hasattr(torch.ops._C, "qwen38_ple_spec_add_sm70_v2_out"):
+
+    @register_fake("_C::qwen38_ple_spec_add_sm70_v2_out")
+    def _qwen38_ple_spec_add_sm70_v2_out_fake(
+        residual_inout: torch.Tensor,
+        state: torch.Tensor,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        ids: torch.Tensor,
+        starts: torch.Tensor,
+        accepted: torch.Tensor,
+    ) -> None:
+        return None
+
+
+if hasattr(torch.ops._C, "qwen38_ple_kv_proj_local_sm70_v2_out"):
+
+    @register_fake("_C::qwen38_ple_kv_proj_local_sm70_v2_out")
+    def _qwen38_ple_kv_proj_local_sm70_v2_out_fake(
+        key_out: torch.Tensor,
+        val_out: torch.Tensor,
+        embeddings: torch.Tensor,
+        scale: torch.Tensor,
+        key_w: torch.Tensor,
+        val_w: torch.Tensor,
     ) -> None:
         return None

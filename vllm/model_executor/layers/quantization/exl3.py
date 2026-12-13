@@ -423,6 +423,7 @@ _DECODE_WS_MAX_TOKENS = int(os.environ.get("VLLM_EXL3_DECODE_WS_MAX_TOKENS", "19
 COMPACT_PREFILL = os.environ.get("VLLM_EXL3_COMPACT_PREFILL", "1") != "0"
 ZEROSYNC_COMPACT = os.environ.get("VLLM_EXL3_ZEROSYNC_COMPACT", "0") == "1"
 DECODE_GROUP_M16_MIN_TOKENS = int(os.environ.get("VLLM_EXL3_DECODE_M16_MIN_TOKENS", "999999"))
+DECODE_GROUP_M32_MIN_TOKENS = int(os.environ.get("VLLM_EXL3_DECODE_M32_MIN_TOKENS", "999999"))
 _DECODE_WS_CACHE: dict[tuple[int, int, int, int, int, int], dict[str, torch.Tensor]] = {}
 
 
@@ -450,7 +451,7 @@ def _get_exl3_decode_ws(
             "buf_b": torch.empty(buf_b_bytes, dtype=torch.uint8, device=device),
             "hd": torch.empty((max_s, inter), dtype=torch.float16, device=device),
             "gexp": torch.empty((max_g,), dtype=torch.int32, device=device),
-            "rows": torch.empty((max_g, 8), dtype=torch.int32, device=device),
+            "rows": torch.empty((max_g, 32), dtype=torch.int32, device=device),
         }
         _DECODE_WS_CACHE[key] = ws
     return ws
@@ -572,11 +573,17 @@ def exl3_moe_forward(
         xg = ba[: S * H * 2].view(torch.float16).view(S, H)
         xu = ba[S * H * 2 : 2 * S * H * 2].view(torch.float16).view(S, H)
         ops.exl3_moe_pre_out(xg, xu, x, topk_ids, w13_suh[0], w13_suh[1])
-        if T >= DECODE_GROUP_M16_MIN_TOKENS:
+        if T >= DECODE_GROUP_M32_MIN_TOKENS and not colmajor and ksplit_w13 == 1 and ksplit_w2 == 1 and int(w2_trellis.shape[-1] // 16) == 5:
+            g32_max = S // 32 + min(E, S)
+            rows32 = ws["rows"].view(-1)[: g32_max * 32].view(g32_max, 32)
+            gexp, rows = exl3_group_slots(
+                topk_ids, E, 32, gexp_buf=ws["gexp"][:g32_max], rows_buf=rows32
+            )
+        elif T >= DECODE_GROUP_M16_MIN_TOKENS:
             gexp, rows = exl3_group_slots(topk_ids, E, 16)
         elif T >= GROUP_MIN_TOKENS:
             gexp, rows = exl3_group_slots(
-                topk_ids, E, 8, gexp_buf=ws["gexp"], rows_buf=ws["rows"]
+                topk_ids, E, 8, gexp_buf=ws["gexp"], rows_buf=ws["rows"].view(-1)[: ws["gexp"].shape[0] * 8].view(ws["gexp"].shape[0], 8)
             )
         else:
             gexp, rows = topk_ids.reshape(-1), None

@@ -1947,7 +1947,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             is_sm70_decode_graph_compiling()
             or (
                 not torch.compiler.is_compiling()
-                and num_tokens <= 64
+                and num_tokens <= int(os.environ.get("VLLM_SM70_QSA_PREP_MAX_M", "64"))
                 and (self._text_only or positions.dim() == 1)
             )
         ):

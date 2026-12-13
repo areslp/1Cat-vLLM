@@ -126,6 +126,11 @@ _MADV_DONTNEED = 4
 _CPU_SMALL_NGRAM_TOKENS = 64
 
 logger = init_logger(__name__)
+
+_PP1444_PLE_MAX_REQS = int(os.environ.get("VLLM_PP1444_PLE_MAX_REQS", "8"))
+_PP1444_PLE_MAX_M = int(os.environ.get("VLLM_PP1444_PLE_MAX_M", "64"))
+_PP1444_PLE_KV_LOCAL_MAX_M = int(os.environ.get("VLLM_PP1444_PLE_KV_LOCAL_MAX_M", "64"))
+
 _PLE_DIAGNOSTIC_BUFFERS: dict[str, torch.Tensor] = {}
 
 
@@ -2953,12 +2958,12 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         cap_qlen = conv_state.shape[-1] - 8
         if (
             layer_policy().value("ple_spec_conv")
-            and 1 <= num_reqs <= 8
+            and 1 <= num_reqs <= _PP1444_PLE_MAX_REQS
             and 5 <= cap_qlen <= 8
             and 1 <= spec_query_len <= cap_qlen
             and self.conv_state_len == 9
             and self.short_conv_dilation == 3
-            and 1 <= x_spec.shape[0] <= 64
+            and 1 <= x_spec.shape[0] <= _PP1444_PLE_MAX_M
             and x_spec.shape[1] == 10240
             and x_spec.is_cuda
             and x_spec.dtype == torch.float16
@@ -2979,7 +2984,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             and current_platform.is_device_capability((7, 0))
         ):
             output = torch.empty_like(x_spec)
-            torch.ops._C.qwen38_ple_spec_sm70_out(
+            (torch.ops._C.qwen38_ple_spec_sm70_v2_out if hasattr(torch.ops._C, "qwen38_ple_spec_sm70_v2_out") else torch.ops._C.qwen38_ple_spec_sm70_out)(
                 output,
                 conv_state,
                 x_spec,
@@ -3666,9 +3671,9 @@ def qwen4_exp_ple_kv_gate_norm(
     if (
         not hc_sequence_parallel
         and sm70_ok
-        and 1 <= m <= 64
+        and 1 <= m <= _PP1444_PLE_KV_LOCAL_MAX_M
         and not torch.backends.cuda.matmul.allow_fp16_accumulation
-        and hasattr(torch.ops._C, "qwen38_ple_kv_proj_local_sm70_out")
+        and (hasattr(torch.ops._C, "qwen38_ple_kv_proj_local_sm70_v2_out") or hasattr(torch.ops._C, "qwen38_ple_kv_proj_local_sm70_out"))
         and embeddings.ndim == 2
         and embeddings.shape == (m, 1024)
         and embeddings.is_cuda
@@ -3704,7 +3709,7 @@ def qwen4_exp_ple_kv_gate_norm(
             key = hidden_states.new_empty((m, 10240))
             value = hidden_states.new_empty((m, 2560))
             assert scale is not None
-            torch.ops._C.qwen38_ple_kv_proj_local_sm70_out(
+            (torch.ops._C.qwen38_ple_kv_proj_local_sm70_v2_out if hasattr(torch.ops._C, "qwen38_ple_kv_proj_local_sm70_v2_out") else torch.ops._C.qwen38_ple_kv_proj_local_sm70_out)(
                 key, value, embeddings, scale, kw, vw
             )
             logger.info_once("SM70 Qwen3.8 local PLE KV+gate+norm fusion enabled.")
@@ -3770,12 +3775,12 @@ def qwen4_exp_ple_short_conv_add_inplace(
         conv_weights = layer.conv1d.weight.squeeze(1)
         cap_qlen = conv_state.shape[-1] - 8
         if (
-            1 <= spec_ids.numel() <= 8
+            1 <= spec_ids.numel() <= _PP1444_PLE_MAX_REQS
             and 5 <= cap_qlen <= 8
             and 1 <= meta.spec_query_len <= cap_qlen
             and layer.conv_state_len == 9
             and layer.short_conv_dilation == 3
-            and 1 <= inputs.shape[0] <= 64
+            and 1 <= inputs.shape[0] <= _PP1444_PLE_MAX_M
             and inputs.shape[1] == 10240
             and inputs.is_cuda
             and inputs.dtype == torch.float16
@@ -3798,7 +3803,7 @@ def qwen4_exp_ple_short_conv_add_inplace(
             )
             and current_platform.is_device_capability((7, 0))
         ):
-            torch.ops._C.qwen38_ple_spec_add_sm70_out(
+            (torch.ops._C.qwen38_ple_spec_add_sm70_v2_out if hasattr(torch.ops._C, "qwen38_ple_spec_add_sm70_v2_out") else torch.ops._C.qwen38_ple_spec_add_sm70_out)(
                 residual_inout,
                 conv_state,
                 inputs,

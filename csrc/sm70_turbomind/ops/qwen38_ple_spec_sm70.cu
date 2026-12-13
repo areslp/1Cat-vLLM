@@ -600,8 +600,8 @@ void ple_spec_conv(torch::Tensor output, torch::Tensor state, torch::Tensor x,
                    torch::Tensor weight, torch::Tensor ids,
                    torch::Tensor starts, torch::Tensor accepted) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(1) == 10240 &&
-                  x.size(0) >= 1 && x.size(0) <= 64,
-              "SM70 PLE spec requires M1..64 and H10240");
+                  x.size(0) >= 1 && x.size(0) <= 512,
+              "SM70 PLE spec requires M1..512 and H10240");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* props = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(props->major == 7 && props->minor == 0, "SM70 required");
@@ -615,10 +615,10 @@ void ple_spec_conv(torch::Tensor output, torch::Tensor state, torch::Tensor x,
     TORCH_CHECK(
         t.scalar_type() == at::kInt && t.dim() == 1 && t.is_contiguous(),
         "PLE spec metadata must be contiguous int32 vectors");
-  TORCH_CHECK(ids.numel() >= 1 && ids.numel() <= 8 &&
+  TORCH_CHECK(ids.numel() >= 1 && ids.numel() <= 64 &&
                   starts.numel() >= ids.numel() + 1 &&
                   accepted.numel() >= ids.numel(),
-              "PLE spec fast path requires 1..8 speculative requests");
+              "PLE spec fast path requires 1..64 speculative requests");
   const int64_t cap = state.dim() == 3 ? state.size(2) : 0;
   const int64_t qlen = cap - 8;
   TORCH_CHECK(state.dim() == 3 && state.size(0) > 0 && state.size(1) == 10240 &&
@@ -673,8 +673,8 @@ void ple_spec_conv_add(torch::Tensor residual_inout, torch::Tensor state,
                        torch::Tensor x, torch::Tensor weight, torch::Tensor ids,
                        torch::Tensor starts, torch::Tensor accepted) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(1) == 10240 &&
-                  x.size(0) >= 1 && x.size(0) <= 64,
-              "SM70 PLE spec add requires M1..64 and H10240");
+                  x.size(0) >= 1 && x.size(0) <= 512,
+              "SM70 PLE spec add requires M1..512 and H10240");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* props = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(props->major == 7 && props->minor == 0, "SM70 required");
@@ -689,10 +689,10 @@ void ple_spec_conv_add(torch::Tensor residual_inout, torch::Tensor state,
     TORCH_CHECK(
         t.scalar_type() == at::kInt && t.dim() == 1 && t.is_contiguous(),
         "PLE spec add metadata must be contiguous int32 vectors");
-  TORCH_CHECK(ids.numel() >= 1 && ids.numel() <= 8 &&
+  TORCH_CHECK(ids.numel() >= 1 && ids.numel() <= 64 &&
                   starts.numel() >= ids.numel() + 1 &&
                   accepted.numel() >= ids.numel(),
-              "PLE spec add fast path requires 1..8 speculative requests");
+              "PLE spec add fast path requires 1..64 speculative requests");
   const int64_t cap = state.dim() == 3 ? state.size(2) : 0;
   const int64_t qlen = cap - 8;
   TORCH_CHECK(state.dim() == 3 && state.size(0) > 0 && state.size(1) == 10240 &&
@@ -751,7 +751,7 @@ void ple_kv_proj_tp4(torch::Tensor embeddings, torch::Tensor scale,
                   embeddings.size(0) >= 1 &&
                   embeddings.size(0) <= kPlePageRows &&
                   embeddings.size(1) == 1024 && embeddings.is_contiguous(),
-              "PLE TP4 KV proj requires contiguous CUDA [1..64, 1024]");
+              "PLE TP4 KV proj requires contiguous CUDA [1..256, 1024]");
   const bool is_bytes = embeddings.scalar_type() == at::kByte;
   TORCH_CHECK(is_bytes || embeddings.scalar_type() == at::kHalf,
               "PLE TP4 KV proj requires uint8 or float16 embeddings");
@@ -820,9 +820,9 @@ void ple_kv_proj_local(torch::Tensor key_out, torch::Tensor val_out,
                        torch::Tensor embeddings, torch::Tensor scale,
                        torch::Tensor key_w, torch::Tensor val_w) {
   TORCH_CHECK(embeddings.is_cuda() && embeddings.dim() == 2 &&
-                  embeddings.size(0) >= 1 && embeddings.size(0) <= 64 &&
+                  embeddings.size(0) >= 1 && embeddings.size(0) <= 256 &&
                   embeddings.size(1) == 1024 && embeddings.is_contiguous(),
-              "PLE local KV proj requires contiguous CUDA [1..64, 1024]");
+              "PLE local KV proj requires contiguous CUDA [1..256, 1024]");
   const bool is_bytes = embeddings.scalar_type() == at::kByte;
   TORCH_CHECK(is_bytes || embeddings.scalar_type() == at::kHalf,
               "PLE local KV proj requires uint8 or float16 embeddings");
@@ -942,6 +942,26 @@ void ple_gate_norm(torch::Tensor gated_value_out, torch::Tensor normalized_out,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }  // namespace
+#ifdef VLLM_PP1444_PLE_V2_OVERLAY
+TORCH_LIBRARY_FRAGMENT(_C, m) {
+  m.def(
+      "qwen38_ple_spec_sm70_v2_out(Tensor(a!) output, Tensor(b!) state, Tensor x, "
+      "Tensor weight, Tensor ids, Tensor starts, Tensor accepted) -> ()");
+  m.def(
+      "qwen38_ple_spec_add_sm70_v2_out(Tensor(a!) residual_inout, Tensor(b!) "
+      "state, Tensor x, Tensor weight, Tensor ids, Tensor starts, Tensor "
+      "accepted) -> ()");
+  m.def(
+      "qwen38_ple_kv_proj_local_sm70_v2_out(Tensor(a!) key_out, Tensor(b!) "
+      "val_out, Tensor embeddings, Tensor scale, Tensor key_w, Tensor val_w) "
+      "-> ()");
+}
+TORCH_LIBRARY_IMPL(_C, CUDA, m) {
+  m.impl("qwen38_ple_spec_sm70_v2_out", &ple_spec_conv);
+  m.impl("qwen38_ple_spec_add_sm70_v2_out", &ple_spec_conv_add);
+  m.impl("qwen38_ple_kv_proj_local_sm70_v2_out", &ple_kv_proj_local);
+}
+#else
 TORCH_LIBRARY_FRAGMENT(_C, m) {
   m.def(
       "qwen38_ple_spec_sm70_out(Tensor(a!) output, Tensor(b!) state, Tensor x, "
@@ -971,3 +991,5 @@ TORCH_LIBRARY_IMPL(_C, CUDA, m) {
   m.impl("qwen38_ple_kv_proj_local_sm70_out", &ple_kv_proj_local);
   m.impl("qwen38_ple_gate_norm_sm70_out", &ple_gate_norm);
 }
+
+#endif

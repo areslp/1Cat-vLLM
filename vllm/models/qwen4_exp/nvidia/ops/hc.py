@@ -2,7 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NVIDIA HyperConnection kernels for Qwen4Exp."""
 
+import os
 import torch
+
+_PP1444_HC_ELEM_CUDA = os.environ.get("VLLM_PP1444_HC_ELEM_CUDA", "1") != "0"
 
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -169,6 +172,22 @@ def _hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Te
 
     HC_DIM = DIM // hc_count
     out = x.new_empty(N, HC_DIM)
+    if (
+        _PP1444_HC_ELEM_CUDA
+        and hc_count == 4
+        and HC_DIM == 2560
+        and x.is_cuda
+        and x.dtype == torch.float16
+        and gate.dtype == torch.float16
+        and x.data_ptr() % 16 == 0
+        and gate.data_ptr() % 16 == 0
+        and out.data_ptr() % 16 == 0
+        and x.is_contiguous()
+        and gate.is_contiguous()
+        and hasattr(torch.ops._C, "pp1444_hc_gate_mix_out")
+    ):
+        torch.ops._C.pp1444_hc_gate_mix_out(x, gate, out)
+        return out
     BLOCK_SIZE = 512
     _hc_gate_mix_kernel[(N, triton.cdiv(HC_DIM, BLOCK_SIZE))](
         x,
@@ -599,6 +618,31 @@ def _hc_combine_norm(
 
     out = residual.new_empty(residual.shape)
     y = residual.new_empty(residual.shape)
+    if (
+        _PP1444_HC_ELEM_CUDA
+        and N <= 256
+        and hc_count == 4
+        and hc_dim == 2560
+        and residual.is_cuda
+        and residual.dtype == torch.float16
+        and block_output.dtype == torch.float16
+        and injection_logits.dtype == torch.float16
+        and norm_weight.dtype == torch.float16
+        and residual.data_ptr() % 16 == 0
+        and block_output.data_ptr() % 16 == 0
+        and norm_weight.data_ptr() % 16 == 0
+        and out.data_ptr() % 16 == 0
+        and y.data_ptr() % 16 == 0
+        and residual.is_contiguous()
+        and block_output.is_contiguous()
+        and injection_logits.is_contiguous()
+        and norm_weight.is_contiguous()
+        and hasattr(torch.ops._C, "pp1444_hc_combine_norm_out")
+    ):
+        torch.ops._C.pp1444_hc_combine_norm_out(
+            residual, block_output, injection_logits, norm_weight, out, y, float(eps)
+        )
+        return out, y
     # The M=1 SM70 path is register-bound with the generic 512-wide tile.
     # A 1024-wide tile keeps identical reduction/rounding results and is
     # measurably faster on V100; retain the generic tile for larger batches.
