@@ -155,6 +155,39 @@ class HostReduceCommunicator:
             torch.ops._C.host_reduce_out(output, tensor, self.handle)
         return output
 
+    def all_gather(self, tensor: torch.Tensor, dim: int = -1) -> torch.Tensor | None:
+        if (
+            not self.status["enabled"]
+            or self.world_size != 4
+            or os.environ.get("VLLM_HOST_REDUCE_ALLGATHER", "1") == "0"
+            or not hasattr(torch.ops._C, "host_reduce4_allgather_out")
+        ):
+            return None
+        if tensor.device != self.device or not tensor.is_cuda:
+            return None
+        inp = tensor if tensor.is_contiguous() else tensor.contiguous()
+        nbytes = inp.numel() * inp.element_size()
+        if not (0 < nbytes <= self.max_bytes) or (nbytes % 16) != 0:
+            return None
+        if inp.data_ptr() % 16 != 0:
+            return None
+        if dim < 0:
+            dim += inp.ndim
+        if not (0 <= dim < inp.ndim):
+            return None
+        stacked = torch.empty(
+            (self.world_size,) + tuple(inp.shape),
+            dtype=inp.dtype,
+            device=inp.device,
+        )
+        torch.ops._C.host_reduce4_allgather_out(stacked, inp, self.handle)
+        if dim == 0:
+            return stacked.reshape((self.world_size * inp.shape[0],) + tuple(inp.shape[1:]))
+        size = inp.shape
+        return stacked.movedim(0, dim).reshape(
+            size[:dim] + (self.world_size * size[dim],) + size[dim + 1 :]
+        )
+
     def all_reduce_sum2(
         self, tensor_a: torch.Tensor, tensor_b: torch.Tensor
     ) -> torch.Tensor | None:

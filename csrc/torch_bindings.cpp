@@ -1125,6 +1125,36 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "exl3_moe_group_out(Tensor(a!) gexp, Tensor(b!) rows, "
       "Tensor topk_ids, int num_experts) -> ()");
   ops.impl("exl3_moe_group_out", torch::kCUDA, &exl3_moe_group_out);
+  ops.def("exl3_moe_set_kernel_flags(int smem_decode, int coop_n64) -> ()",
+          &exl3_moe_set_kernel_flags);
+  ops.def(
+      "exl3_moe_pre_compact_out(Tensor(a!) out, Tensor(b!)? out2, Tensor x, "
+      "Tensor active_toks, Tensor active_eids, Tensor suh, Tensor? suh2) -> ()");
+  ops.impl("exl3_moe_pre_compact_out", torch::kCUDA, &exl3_moe_pre_compact_out);
+  ops.def(
+      "exl3_moe_post_compact_out(Tensor(a!) out, Tensor yd, "
+      "Tensor slot_to_compact, Tensor topk_ids, Tensor topk_weights, "
+      "Tensor svh) -> ()");
+  ops.impl("exl3_moe_post_compact_out", torch::kCUDA, &exl3_moe_post_compact_out);
+  ops.def(
+      "exl3_moe_dequant_fp16_out(Tensor(a!) out_w, Tensor trellis, "
+      "Tensor sel_experts, int codebook=0) -> ()");
+  ops.impl("exl3_moe_dequant_fp16_out", torch::kCUDA, &exl3_moe_dequant_fp16_out);
+  ops.def(
+      "exl3_moe_compact_group_out(Tensor(a!) active_toks, Tensor(b!) active_eids, "
+      "Tensor(c!) slot_to_compact, Tensor(d!) d_s_act, Tensor(e!) gexp, "
+      "Tensor(f!) rows, Tensor topk_ids, int num_experts) -> ()");
+  ops.impl("exl3_moe_compact_group_out", torch::kCUDA, &exl3_moe_compact_group_out);
+  ops.def(
+      "exl3_moe_pre_compact_async_out(Tensor(a!) out, Tensor(b!)? out2, Tensor x, "
+      "Tensor active_toks, Tensor active_eids, Tensor d_s_act, Tensor suh, "
+      "Tensor? suh2) -> ()");
+  ops.impl("exl3_moe_pre_compact_async_out", torch::kCUDA, &exl3_moe_pre_compact_async_out);
+  ops.def(
+      "exl3_moe_mid_compact_async_out(Tensor(a!) out, Tensor yg, Tensor yu, "
+      "Tensor active_eids, Tensor d_s_act, Tensor g_svh, Tensor u_svh, "
+      "Tensor d_suh, float limit=0.0) -> ()");
+  ops.impl("exl3_moe_mid_compact_async_out", torch::kCUDA, &exl3_moe_mid_compact_async_out);
 
   ops.def(
       "sm70_glm53_moe_permute_q8_out("

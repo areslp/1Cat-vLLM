@@ -1,9 +1,38 @@
-import os
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SM70 auxiliary bindings and their fake implementations."""
 
+import os
 import torch
+
+_PP1444_LOADED_LIBS: list[str] = []
+
+
+def _load_pp1444_in_tree_libs() -> None:
+    if os.environ.get("VLLM_PP1444_DISABLE_IN_TREE_LIBS") == "1":
+        return
+    try:
+        import vllm._C  # noqa: F401  # ensure base _C schemas exist before overlay impls
+    except Exception:
+        pass
+    lib_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "_sm70_pp1444")
+    if not os.path.isdir(lib_dir):
+        return
+    for fname in (
+        "libexl3_moe_sm70.so",
+        "libhost_reduce4.so",
+        "libpp1444_sm70_dense.so",
+        "libpp1444_hc_mma.so",
+        "libpp1444_r2_ops.so",
+    ):
+        fpath = os.path.join(lib_dir, fname)
+        if os.path.isfile(fpath):
+            torch.ops.load_library(fpath)
+            _PP1444_LOADED_LIBS.append(fname)
+
+
+_load_pp1444_in_tree_libs()
+
 
 from .common import _op, _qwen38_qpn8_op, register_fake
 

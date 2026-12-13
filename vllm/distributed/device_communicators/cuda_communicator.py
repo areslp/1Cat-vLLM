@@ -440,6 +440,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
         )
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        if self.host_reduce_comm is not None:
+            host_ag = self.host_reduce_comm.all_gather(input_, dim=dim)
+            if host_ag is not None:
+                return host_ag
         # VLLM_V41_AR_ALLGATHER=1 (default off): small all-gathers as one
         # custom all-reduce of a zero-padded stack (exact: x + 0 == x). On a
         # node-local TP group the push all-reduce costs tens of microseconds

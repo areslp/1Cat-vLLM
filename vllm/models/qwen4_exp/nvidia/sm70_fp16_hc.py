@@ -35,6 +35,7 @@ _HC_HIDDEN = _HC_COUNT * _HC_DIM
 _PP1444_HC_FUSED = os.environ.get("VLLM_PP1444_HC_FUSED", "0") == "1"
 _PP1444_HC_MAX_M = int(os.environ.get("VLLM_PP1444_HC_MAX_M", "64"))
 _PP1444_HC_INPLACE_PACK = os.environ.get("VLLM_PP1444_HC_INPLACE_PACK", "0") == "1"
+_PP1444_HC_INPLACE_MAX_M = max(1, min(192, int(os.environ.get("VLLM_PP1444_HC_INPLACE_MAX_M", "192"))))
 _PP1444_HC_UNPACK_SCRATCH: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
@@ -485,7 +486,7 @@ def _qwen38_sm70_fp16_fused_hc(
         x2d = x.reshape(-1, _HC_HIDDEN).contiguous()
         m = x2d.shape[0]
         if (
-            1 <= m <= 192
+            1 <= m <= _PP1444_HC_INPLACE_MAX_M
             and not envs.VLLM_BATCH_INVARIANT
             and not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
             and not torch.backends.cuda.matmul.allow_fp16_accumulation

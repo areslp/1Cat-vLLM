@@ -2079,6 +2079,61 @@ void router_shared_up_batch_fp32(torch::Tensor router_out,
 
 }  // namespace
 
+#ifdef VLLM_PP1444_DENSE_V2_OVERLAY
+TORCH_LIBRARY_FRAGMENT(_C, m) {
+  m.def(
+      "qwen38_shared_up_batch_sm70_v2_out(Tensor(a!) out, Tensor(b!) partial, "
+      "Tensor x, Tensor packed) -> ()");
+  m.def(
+      "qwen38_shared_up_batch_fp32_sm70_v2_out(Tensor(a!) out, Tensor(b!) "
+      "partial, "
+      "Tensor x, Tensor packed) -> ()");
+  m.def(
+      "qwen38_shared_gate_mul_sm70_v2_out(Tensor(a!) out, Tensor logits, "
+      "Tensor source) -> ()");
+  m.def(
+      "qwen38_shared_gate_dot_mul_sm70_v2_out(Tensor(a!) inout, Tensor x, "
+      "Tensor gate_w) -> ()");
+  m.def(
+      "qwen38_shared_down_gated_sm70_v2_out(Tensor(a!) out, Tensor hidden_x, "
+      "Tensor act_out, Tensor down_w, Tensor gate_w) -> ()");
+  m.def(
+      "qwen38_router_batch_sm70_v2_out(Tensor(a!) out, Tensor x, Tensor packed) "
+      "-> ()");
+  m.def(
+      "qwen38_dense_batch_sm70_v2_out(Tensor(a!) out, Tensor x, Tensor weight) -> "
+      "()");
+  m.def(
+      "qwen38_gdn_input_batch_sm70_v2_out(Tensor(a!) qkv, Tensor(b!) z, "
+      "Tensor(c!) b, Tensor(d!) a, Tensor x, Tensor qw, Tensor bw) -> ()");
+  m.def(
+      "qwen38_gdn_input_mtp_batch_sm70_v2_out(Tensor(a!) qkv, Tensor(b!) z, "
+      "Tensor(c!) b, Tensor(d!) a, Tensor x, Tensor qw, Tensor bw) -> ()");
+  m.def(
+      "qwen38_qsa_input_batch_sm70_v2_out(Tensor(a!) qkv, Tensor(b!) idx_qk, "
+      "Tensor x, Tensor qw, Tensor iw) -> ()");
+  m.def(
+      "qwen38_qsa_input_mtp_batch_sm70_v2_out(Tensor(a!) qkv, Tensor(b!) idx_qk, "
+      "Tensor x, Tensor qw, Tensor iw) -> ()");
+}
+TORCH_LIBRARY_IMPL(_C, CUDA, m) {
+  m.impl("qwen38_router_shared_up_batch_sm70_out", &router_shared_up_batch);
+  m.impl("qwen38_router_shared_up_batch_fp32_sm70_out",
+         &router_shared_up_batch_fp32);
+  m.impl("qwen38_shared_up_batch_sm70_v2_out", &shared_up_batch);
+  m.impl("qwen38_shared_up_batch_fp32_sm70_v2_out", &shared_up_batch_fp32);
+  m.impl("qwen38_shared_gate_mul_sm70_v2_out", &shared_gate_mul);
+  m.impl("qwen38_shared_gate_dot_mul_sm70_v2_out", &shared_gate_dot_mul);
+  m.impl("qwen38_shared_down_gated_sm70_v2_out", &shared_down_gated);
+  m.impl("qwen38_router_batch_sm70_v2_out", &router_batch);
+  m.impl("qwen38_dense_batch_sm70_v2_out", &dense_batch);
+  m.impl("qwen38_gdn_input_batch_sm70_v2_out", &gdn_input_batch);
+  m.impl("qwen38_gdn_input_mtp_batch_sm70_v2_out", &gdn_input_mtp_batch);
+  m.impl("qwen38_qsa_input_batch_sm70_v2_out", &qsa_input_batch);
+  m.impl("qwen38_qsa_input_mtp_batch_sm70_v2_out", &qsa_input_mtp_batch);
+}
+
+#else
 TORCH_LIBRARY_FRAGMENT(_C, m) {
   m.def(
       "qwen38_router_shared_up_batch_sm70_out(Tensor(a!) router_out, "
@@ -2137,3 +2192,5 @@ TORCH_LIBRARY_IMPL(_C, CUDA, m) {
   m.impl("qwen38_qsa_input_batch_sm70_out", &qsa_input_batch);
   m.impl("qwen38_qsa_input_mtp_batch_sm70_out", &qsa_input_mtp_batch);
 }
+
+#endif

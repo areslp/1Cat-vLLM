@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
@@ -621,8 +622,25 @@ class KVCacheManager:
     def _materialize_decode_snapshots(self) -> None:
         cache = self.partial_cache
         assert cache is not None
-        pending, self._pending_decode_snapshots = self._pending_decode_snapshots, []
         managers = self.coordinator.single_type_managers
+        max_per_step = int(
+            os.environ.get("VLLM_PARTIAL_CACHE_MAX_DECODE_SNAPSHOTS_PER_STEP", "1")
+        )
+        has_active = bool(
+            self._mamba_group_ids
+            and managers[self._mamba_group_ids[0]].req_to_blocks
+        )
+        if (
+            has_active
+            and max_per_step > 0
+            and len(self._pending_decode_snapshots) > max_per_step
+        ):
+            pending = self._pending_decode_snapshots[:max_per_step]
+            self._pending_decode_snapshots = self._pending_decode_snapshots[
+                max_per_step:
+            ]
+        else:
+            pending, self._pending_decode_snapshots = self._pending_decode_snapshots, []
         for (
             key,
             boundary,
@@ -630,8 +648,11 @@ class KVCacheManager:
             non_mamba_sources,
             pinned_parents,
         ) in pending:
+            flat_sources = [b for blks in non_mamba_sources.values() for b in blks]
             if cache.contains(key):
                 self._defer_release(list(chosen_mamba.values()))
+                if flat_sources:
+                    self._defer_release(flat_sources)
                 if pinned_parents:
                     self.block_pool.free_blocks(pinned_parents)
                 continue
@@ -641,6 +662,8 @@ class KVCacheManager:
                     break
             if not self._can_allocate(demand):
                 self._defer_release(list(chosen_mamba.values()))
+                if flat_sources:
+                    self._defer_release(flat_sources)
                 if pinned_parents:
                     self.block_pool.free_blocks(pinned_parents)
                 continue
@@ -658,6 +681,8 @@ class KVCacheManager:
                     self._block_copy_groups.append(group_id)
                     self._copy_origin_this_step[target.block_id] = source.block_id
                 targets.append(group_targets)
+            if flat_sources:
+                self._defer_release(flat_sources)
             copy_last = [
                 isinstance(m, CircularBufferManager) or boundary % m.block_size != 0
                 for m in managers
@@ -677,23 +702,34 @@ class KVCacheManager:
         demand = {gid: 2 for gid in self._mamba_group_ids}
         headroom = min(8, max(2, self.block_pool.num_gpu_blocks // 16))
         reserve = sum(demand.values()) + headroom
-        if self.block_pool.get_num_free_blocks() < reserve or not self._can_allocate(
-            demand
-        ):
+        state_blocks = getattr(self.block_pool, "_device_state_blocks", 0) or 0
+
+        def _state_headroom_ok() -> bool:
+            if not state_blocks:
+                return self.block_pool.get_num_free_blocks() >= reserve
+            free_state = self.block_pool.free_block_queue.state.num_free_blocks
+            mamba_mgr = self.coordinator.single_type_managers[self._mamba_group_ids[0]]
+            active_reqs = len(mamba_mgr.req_to_blocks)
+            unmounted_peers = max(0, active_reqs - len(self._decode_ckpt_blocks) - 1)
+            # Reserve 1 mandatory boundary state block per mamba group for every
+            # active peer that has not yet mounted decode_ckpt so optional
+            # partial-prefix checkpointing never triggers active preemption.
+            state_reserve = sum(demand.values()) + max(
+                len(self._mamba_group_ids),
+                unmounted_peers * len(self._mamba_group_ids),
+            )
+            return free_state >= state_reserve
+
+        if not _state_headroom_ok() or not self._can_allocate(demand):
             cache = self.partial_cache
             while (
                 cache is not None
                 and len(cache.entries) > 4
-                and (
-                    self.block_pool.get_num_free_blocks() < reserve
-                    or not self._can_allocate(demand)
-                )
+                and (not _state_headroom_ok() or not self._can_allocate(demand))
                 and cache.evict_one()
             ):
                 pass
-        if self.block_pool.get_num_free_blocks() < reserve or not self._can_allocate(
-            demand
-        ):
+        if not _state_headroom_ok() or not self._can_allocate(demand):
             return
         managers = self.coordinator.single_type_managers
         ckpt_map: dict[int, tuple[KVCacheBlock, KVCacheBlock]] = {}
@@ -791,7 +827,6 @@ class KVCacheManager:
                     flat = [b for blks in non_mamba_sources.values() for b in blks]
                     if flat:
                         self.block_pool.touch(flat)
-                        self._defer_release(flat)
                     if pinned_parents:
                         self.block_pool.touch(pinned_parents)
                     self._pending_decode_snapshots.append(
@@ -1328,8 +1363,17 @@ class KVCacheManager:
         """
         if self.partial_cache is not None:
             self.partial_cache.clear()
-            for _, _, chosen, _, pinned_parents in self._pending_decode_snapshots:
-                self.block_pool.free_blocks(list(chosen.values()) + pinned_parents)
+            for (
+                _,
+                _,
+                chosen,
+                non_mamba_sources,
+                pinned_parents,
+            ) in self._pending_decode_snapshots:
+                flat_sources = [b for blks in non_mamba_sources.values() for b in blks]
+                self.block_pool.free_blocks(
+                    list(chosen.values()) + flat_sources + pinned_parents
+                )
             for _, blocks in self._deferred_release:
                 self.block_pool.free_blocks(blocks)
             self._deferred_release = []

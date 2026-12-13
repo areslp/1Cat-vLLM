@@ -498,6 +498,36 @@ void exl3_moe_post_out(torch::Tensor out, torch::Tensor yd,
                        torch::Tensor d_svh, int64_t ksplit);
 void exl3_moe_group_out(torch::Tensor gexp, torch::Tensor rows,
                         torch::Tensor topk_ids, int64_t num_experts);
+void exl3_moe_set_kernel_flags(int64_t smem_decode, int64_t coop_n64);
+void exl3_moe_pre_compact_out(torch::Tensor out,
+                              std::optional<torch::Tensor> out2,
+                              torch::Tensor x, torch::Tensor active_toks,
+                              torch::Tensor active_eids, torch::Tensor suh,
+                              std::optional<torch::Tensor> suh2);
+void exl3_moe_post_compact_out(torch::Tensor out, torch::Tensor yd,
+                               torch::Tensor slot_to_compact,
+                               torch::Tensor topk_ids,
+                               torch::Tensor topk_weights, torch::Tensor svh);
+void exl3_moe_dequant_fp16_out(torch::Tensor out_w, torch::Tensor trellis,
+                               torch::Tensor sel_experts, int64_t codebook);
+void exl3_moe_compact_group_out(torch::Tensor active_toks,
+                                torch::Tensor active_eids,
+                                torch::Tensor slot_to_compact,
+                                torch::Tensor d_s_act,
+                                torch::Tensor gexp, torch::Tensor rows,
+                                torch::Tensor topk_ids, int64_t num_experts);
+void exl3_moe_pre_compact_async_out(torch::Tensor out,
+                                    std::optional<torch::Tensor> out2,
+                                    torch::Tensor x, torch::Tensor active_toks,
+                                    torch::Tensor active_eids,
+                                    torch::Tensor d_s_act,
+                                    torch::Tensor suh,
+                                    std::optional<torch::Tensor> suh2);
+void exl3_moe_mid_compact_async_out(torch::Tensor out, torch::Tensor yg,
+                                    torch::Tensor yu, torch::Tensor active_eids,
+                                    torch::Tensor d_s_act,
+                                    torch::Tensor g_svh, torch::Tensor u_svh,
+                                    torch::Tensor d_suh, double limit);
 
 void sm70_glm53_moe_permute_q8_out(torch::Tensor input, torch::Tensor topk_ids,
                                    torch::Tensor permuted_input,

@@ -20,7 +20,7 @@ from vllm.platforms import current_platform
 logger = init_logger(__name__)
 
 DCP2_MAX_M = 64
-DCP2_HOST_MAX_M = 256
+DCP2_HOST_MAX_M = max(1, min(256, int(os.environ.get("VLLM_SM70_DCP2_HOST_MAX_M", "256"))))
 DCP2_H_LOCAL = 6
 DCP2_DIM = 256
 # Double-buffered uint2 (8B) ping-pong exchange slots per rank (NVLink P2P).

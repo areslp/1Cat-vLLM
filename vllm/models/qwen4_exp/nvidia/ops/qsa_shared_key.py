@@ -3,6 +3,7 @@
 """Capability-gated shared-key scoring and fused Top-512 for QSA decode."""
 
 import importlib
+import os
 from functools import lru_cache
 
 import torch
@@ -16,22 +17,34 @@ logger = init_logger(__name__)
 _HIST_BINS = 512
 _TOPK = 512
 _MAX_TIE_CAP = 8192
-_MAX_ROWS = 64
-_STANDALONE_TOPK_WS: dict[torch.device, tuple[torch.Tensor, ...]] = {}
+_MAX_ROWS = int(os.environ.get("VLLM_SM70_QSA_SHARED_KEY_MAX_ROWS", "256"))
+_STANDALONE_TOPK_WS: dict[tuple[torch.device, int], tuple[torch.Tensor, ...]] = {}
 
 
-def _fused_topk_workspace(device: torch.device) -> tuple[torch.Tensor, ...]:
+def _ws_bucket(rows: int) -> int:
+    if rows <= 64:
+        return 64
+    if rows <= 128:
+        return 128
+    return 256
+
+
+def _fused_topk_workspace(
+    device: torch.device, rows: int = 64
+) -> tuple[torch.Tensor, ...]:
+    cap = _ws_bucket(rows)
     cache = workspace_cache("sm70_qsa_indexer_topk", _STANDALONE_TOPK_WS)
-    ws = cache.get(device)
+    key = (device, cap)
+    ws = cache.get(key)
     if ws is None:
         ws = (
-            torch.zeros((_MAX_ROWS, _HIST_BINS), dtype=torch.int32, device=device),
-            torch.empty((_MAX_ROWS, _TOPK), dtype=torch.int32, device=device),
-            torch.empty((_MAX_ROWS, _MAX_TIE_CAP), dtype=torch.int32, device=device),
-            torch.empty((_MAX_ROWS, _MAX_TIE_CAP), dtype=torch.int32, device=device),
-            torch.zeros((_MAX_ROWS, 8), dtype=torch.int32, device=device),
+            torch.zeros((cap, _HIST_BINS), dtype=torch.int32, device=device),
+            torch.empty((cap, _TOPK), dtype=torch.int32, device=device),
+            torch.empty((cap, _MAX_TIE_CAP), dtype=torch.int32, device=device),
+            torch.empty((cap, _MAX_TIE_CAP), dtype=torch.int32, device=device),
+            torch.zeros((cap, 8), dtype=torch.int32, device=device),
         )
-        cache[device] = ws
+        cache[key] = ws
     retain_for_capture(cache, ws, ws[0])
     return ws
 
@@ -156,7 +169,7 @@ def maybe_shared_key_topk(
     if not hasattr(torch.ops.vllm_sm70_qsa_indexer, "run_topk"):
         return False
     ws_hist, ws_greater, ws_tie_keys, ws_tie_idx, ws_meta = _fused_topk_workspace(
-        q.device
+        q.device, int(q.shape[0])
     )
     scores = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
     visible = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)

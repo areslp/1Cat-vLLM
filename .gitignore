@@ -258,3 +258,7 @@ flash-attention-v100/*.egg-info/
 # Local agent state and benchmark artifacts.
 .serena/
 bench_results/
+
+# PP-1444 local SM70 build artifacts
+.build_sm70_pp1444/
+vllm/_sm70_pp1444/

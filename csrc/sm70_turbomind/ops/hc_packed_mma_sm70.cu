@@ -1,3 +1,4 @@
+#include <cstdlib>
 // SPDX-License-Identifier: Apache-2.0
 // Zero-VRAM In-Place Packed Volta MMA884 Replicated HyperConnection Kernels
 // for SM70 (V100) supporting M = 1..192 (C1, C8, C12, C16) + fast unpack for prefill.
@@ -233,6 +234,132 @@ __global__ void pp1444_hc_unpack_up_kernel(const uint4* __restrict__ packed,
   w_up[idx] = __ldg(packed + src);
 }
 
+
+// Fused Down MMA + deterministic last-CTA split-K reduction (eliminates the
+// separate pp1444_hc_down_reduce_kernel launch: 98-106 fewer launches/step!).
+// Uses a zeroed int32 arrival counter[11 * gy]; the 20th arriving split CTA
+// resets its counter to 0 (CUDA-graph safe!) and sums partials[0..19] in exact
+// ascending split order (bitwise identical to the 2-kernel path!).
+template <int kM8>
+__global__ __launch_bounds__(32, 8) void pp1444_hc_down_mma_fused_kernel(
+    const half* __restrict__ x, const half* __restrict__ packed,
+    float* __restrict__ partials, int* __restrict__ counters,
+    half* __restrict__ lora, half* __restrict__ injection, int rows) {
+  const int lane = threadIdx.x;
+  const int tile = blockIdx.x;
+  const int group_base = blockIdx.y * kM8;
+  const int split = blockIdx.z;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int quad = (lane >> 2) & 3;
+  const int col = quad * 8 + r;
+  const half* w = packed + static_cast<size_t>(tile) * 10240 * 32;
+
+  float accum[kM8][8];
+#pragma unroll
+  for (int p = 0; p < kM8; ++p)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) accum[p][i] = 0.0f;
+
+#pragma unroll 4
+  for (int g = 0; g < 32; ++g) {
+    const int kg = split * 32 + g;
+    const uint4 lo = *reinterpret_cast<const uint4*>(w + (kg * 64 + col) * 8);
+    const uint4 hi = *reinterpret_cast<const uint4*>(w + (kg * 64 + 32 + col) * 8);
+#pragma unroll
+    for (int p = 0; p < kM8; ++p) {
+      const int row = (group_base + p) * 8 + r;
+      uint4 a = make_uint4(0, 0, 0, 0), b = a;
+      if (row < rows) {
+        const half* input = x + static_cast<size_t>(row) * 10240 + kg * 16;
+        a = *reinterpret_cast<const uint4*>(input);
+        b = *reinterpret_cast<const uint4*>(input + 8);
+      }
+      mma884(accum[p], a.x, a.y, lo.x, lo.y);
+      mma884(accum[p], a.z, a.w, lo.z, lo.w);
+      mma884(accum[p], b.x, b.y, hi.x, hi.y);
+      mma884(accum[p], b.z, b.w, hi.z, hi.w);
+    }
+  }
+
+#pragma unroll
+  for (int p = 0; p < kM8; ++p) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int row =
+          (group_base + p) * 8 + ((i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1));
+      const int n = tile * 32 + quad * 8 +
+                    ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+      if (row < rows) {
+        partials[(static_cast<size_t>(split) * rows + row) * 352 + n] =
+            accum[p][i];
+      }
+    }
+  }
+  __threadfence();
+  __syncwarp();
+  int is_last = 0;
+  if (lane == 0) {
+    int slot = blockIdx.y * 11 + tile;
+    int prev = atomicAdd(&counters[slot], 1);
+    if (prev == 19) {
+      counters[slot] = 0;
+      is_last = 1;
+    }
+  }
+  is_last = __shfl_sync(0xffffffffu, is_last, 0);
+  if (!is_last) return;
+
+  // 32 lanes handle 32 columns of this tile (tile * 32 + lane) for all rows in this group!
+  const int n = tile * 32 + lane;
+  if (n >= 324) return;
+#pragma unroll
+  for (int p = 0; p < kM8; ++p) {
+#pragma unroll
+    for (int mr = 0; mr < 8; ++mr) {
+      const int row = (group_base + p) * 8 + mr;
+      if (row >= rows) continue;
+      float acc = 0.0f;
+#pragma unroll
+      for (int s = 0; s < 20; ++s) {
+        acc += partials[(static_cast<size_t>(s) * rows + row) * 352 + n];
+      }
+      const float value = __half2float(__float2half_rn(acc));
+      if (n < 320) {
+        const float scaled = div_full(value, 4.0f);
+        lora[static_cast<size_t>(row) * 320 + n] =
+            __float2half_rn(scaled * sigmoid_exact(scaled));
+      } else {
+        injection[static_cast<size_t>(row) * 4 + (n - 320)] =
+            __float2half_rn(value);
+      }
+    }
+  }
+}
+
+static int* get_hc_down_counters(int device, int need) {
+  static int* ptrs[8] = {nullptr};
+  static int caps[8] = {0};
+  if (device < 0 || device >= 8) return nullptr;
+  if (ptrs[device] == nullptr || caps[device] < need) {
+    if (ptrs[device]) cudaFree(ptrs[device]);
+    int alloc = need < 256 ? 256 : need;
+    cudaMalloc(&ptrs[device], static_cast<size_t>(alloc) * sizeof(int));
+    cudaMemset(ptrs[device], 0, static_cast<size_t>(alloc) * sizeof(int));
+    ptrs[device] = ptrs[device];
+    caps[device] = alloc;
+  }
+  return ptrs[device];
+}
+
+static inline bool use_hc_down_fused() {
+  static int flag = -1;
+  if (flag < 0) {
+    const char* env = std::getenv("VLLM_PP1444_HC_DOWN_FUSED");
+    flag = (env && env[0] == '1') ? 1 : 0;
+  }
+  return flag != 0;
+}
+
 void pp1444_hc_replicated_mma_out(torch::Tensor input, torch::Tensor packed_down,
                                   torch::Tensor packed_up, torch::Tensor partials,
                                   torch::Tensor lora, torch::Tensor output,
@@ -258,23 +385,41 @@ void pp1444_hc_replicated_mma_out(torch::Tensor input, torch::Tensor packed_down
   half* op = reinterpret_cast<half*>(output.data_ptr());
   half* ip = reinterpret_cast<half*>(injection.data_ptr());
 
+  const bool fused_down = use_hc_down_fused();
+  int* cnt_ptr = fused_down ? get_hc_down_counters(input.get_device(), 256) : nullptr;
   if (m <= 8) {
-    pp1444_hc_down_mma_kernel<1><<<dim3(11, 1, 20), 32, 0, stream>>>(xp, dp, pp, m);
-    pp1444_hc_down_reduce_kernel<<<(m * 324 + 127) / 128, 128, 0, stream>>>(pp, lp, ip, m);
+    if (fused_down && cnt_ptr) {
+      pp1444_hc_down_mma_fused_kernel<1><<<dim3(11, 1, 20), 32, 0, stream>>>(xp, dp, pp, cnt_ptr, lp, ip, m);
+    } else {
+      pp1444_hc_down_mma_kernel<1><<<dim3(11, 1, 20), 32, 0, stream>>>(xp, dp, pp, m);
+      pp1444_hc_down_reduce_kernel<<<(m * 324 + 127) / 128, 128, 0, stream>>>(pp, lp, ip, m);
+    }
     pp1444_hc_up_mma_kernel<1><<<dim3(320, 1), 32, 0, stream>>>(lp, up, xp, op, m);
   } else if (m <= 16) {
-    pp1444_hc_down_mma_kernel<2><<<dim3(11, 1, 20), 32, 0, stream>>>(xp, dp, pp, m);
-    pp1444_hc_down_reduce_kernel<<<(m * 324 + 127) / 128, 128, 0, stream>>>(pp, lp, ip, m);
+    if (fused_down && cnt_ptr) {
+      pp1444_hc_down_mma_fused_kernel<2><<<dim3(11, 1, 20), 32, 0, stream>>>(xp, dp, pp, cnt_ptr, lp, ip, m);
+    } else {
+      pp1444_hc_down_mma_kernel<2><<<dim3(11, 1, 20), 32, 0, stream>>>(xp, dp, pp, m);
+      pp1444_hc_down_reduce_kernel<<<(m * 324 + 127) / 128, 128, 0, stream>>>(pp, lp, ip, m);
+    }
     pp1444_hc_up_mma_kernel<2><<<dim3(320, 1), 32, 0, stream>>>(lp, up, xp, op, m);
   } else if (m % 24 == 0 || m > 32) {
     const int gy = (m + 23) / 24;
-    pp1444_hc_down_mma_kernel<3><<<dim3(11, gy, 20), 32, 0, stream>>>(xp, dp, pp, m);
-    pp1444_hc_down_reduce_kernel<<<(m * 324 + 127) / 128, 128, 0, stream>>>(pp, lp, ip, m);
+    if (fused_down && cnt_ptr) {
+      pp1444_hc_down_mma_fused_kernel<3><<<dim3(11, gy, 20), 32, 0, stream>>>(xp, dp, pp, cnt_ptr, lp, ip, m);
+    } else {
+      pp1444_hc_down_mma_kernel<3><<<dim3(11, gy, 20), 32, 0, stream>>>(xp, dp, pp, m);
+      pp1444_hc_down_reduce_kernel<<<(m * 324 + 127) / 128, 128, 0, stream>>>(pp, lp, ip, m);
+    }
     pp1444_hc_up_mma_kernel<3><<<dim3(320, gy), 32, 0, stream>>>(lp, up, xp, op, m);
   } else {
     const int gy = (m + 15) / 16;
-    pp1444_hc_down_mma_kernel<2><<<dim3(11, gy, 20), 32, 0, stream>>>(xp, dp, pp, m);
-    pp1444_hc_down_reduce_kernel<<<(m * 324 + 127) / 128, 128, 0, stream>>>(pp, lp, ip, m);
+    if (fused_down && cnt_ptr) {
+      pp1444_hc_down_mma_fused_kernel<2><<<dim3(11, gy, 20), 32, 0, stream>>>(xp, dp, pp, cnt_ptr, lp, ip, m);
+    } else {
+      pp1444_hc_down_mma_kernel<2><<<dim3(11, gy, 20), 32, 0, stream>>>(xp, dp, pp, m);
+      pp1444_hc_down_reduce_kernel<<<(m * 324 + 127) / 128, 128, 0, stream>>>(pp, lp, ip, m);
+    }
     pp1444_hc_up_mma_kernel<2><<<dim3(320, gy), 32, 0, stream>>>(lp, up, xp, op, m);
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();

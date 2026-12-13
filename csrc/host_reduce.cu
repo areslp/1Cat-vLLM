@@ -719,6 +719,98 @@ void host_reduce_mode_out(torch::Tensor output, torch::Tensor input,
                             static_cast<int>(mode));
 }
 
+// ---------------- 4-rank Direct Host-SHM AllGather kernel ----------------
+// Gathers rank-local input [n8 int4s] from all 4 ranks into output [4, n8 int4s].
+// Reuses the existing NUMA-local in_data slots and flags1 bank (zero extra SHM).
+// Bit-exact for any 16-byte-aligned dtype (fp16/fp32/int32/int64), 100% graph-safe.
+__global__ void __launch_bounds__(kThreads)
+    host_reduce_kernel_4_allgather(const int4* __restrict__ x,
+                                   int4* __restrict__ out, int n8,
+                                   unsigned* flags1, int4* in_data, int rank,
+                                   int slot_int4, unsigned* counters) {
+  __shared__ unsigned s_seq;
+  if (threadIdx.x == 0) {
+    s_seq = *reinterpret_cast<volatile unsigned*>(counters) + 1u;
+  }
+  __syncthreads();
+  const unsigned seq = s_seq;
+  const int parity = seq & 1u;
+  int4* my_in = in_data + static_cast<size_t>(parity * 4 + rank) * slot_int4;
+  int4* my_out = out + static_cast<size_t>(rank) * n8;
+
+  const int per_block = (n8 + gridDim.x - 1) / gridDim.x;
+  const int begin = blockIdx.x * per_block;
+  const int end = min(n8, begin + per_block);
+
+  for (int i = begin + threadIdx.x; i < end; i += kThreads) {
+    int4 v = x[i];
+    my_in[i] = v;
+    my_out[i] = v;
+  }
+  __threadfence_system();
+  __syncthreads();
+
+  if (threadIdx.x == 0) {
+    store_flag_volatile(flag_ptr(flags1, parity, rank, blockIdx.x), seq);
+#pragma unroll
+    for (int step = 1; step < 4; ++step) {
+      const int p = (rank + step) & 3;
+      const unsigned* pf = flag_ptr(flags1, parity, p, blockIdx.x);
+      while (load_flag_volatile(pf) != seq) {
+      }
+    }
+  }
+  __syncthreads();
+
+#pragma unroll
+  for (int step = 1; step < 4; ++step) {
+    const int p = (rank + step) & 3;
+    const int4* peer_in =
+        in_data + static_cast<size_t>(parity * 4 + p) * slot_int4;
+    int4* peer_out = out + static_cast<size_t>(p) * n8;
+    for (int i = begin + threadIdx.x; i < end; i += kThreads) {
+      peer_out[i] = load_volatile(peer_in + i);
+    }
+  }
+  advance_counters(counters, seq);
+}
+
+void host_reduce4_allgather_out(torch::Tensor output, torch::Tensor input,
+                                int64_t handle) {
+  Channel& ch = channel(handle);
+  TORCH_CHECK(ch.world_size == 4, "host_reduce4_allgather: requires world_size=4");
+  TORCH_CHECK(input.is_cuda() && input.is_contiguous(),
+              "host_reduce4_allgather: input must be contiguous CUDA tensor");
+  TORCH_CHECK(output.is_cuda() && output.is_contiguous() &&
+                  output.dtype() == input.dtype() &&
+                  output.device() == input.device() &&
+                  output.numel() == input.numel() * 4,
+              "host_reduce4_allgather: output must be 4x input");
+  const size_t bytes =
+      static_cast<size_t>(input.numel()) * static_cast<size_t>(input.element_size());
+  TORCH_CHECK(bytes > 0 && bytes <= ch.slot_bytes,
+              "host_reduce4_allgather: payload ", bytes, " outside channel ", ch.slot_bytes);
+  TORCH_CHECK(bytes % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(input.data_ptr()) % 16 == 0 &&
+                  reinterpret_cast<uintptr_t>(output.data_ptr()) % 16 == 0,
+              "host_reduce4_allgather: 16-byte alignment required");
+  const c10::cuda::CUDAGuard guard(input.device());
+  const int n8 = static_cast<int>(bytes / 16);
+  unsigned* flags1 = static_cast<unsigned*>(ch.dev);
+  int4* in_data =
+      reinterpret_cast<int4*>(static_cast<char*>(ch.dev) + kFlagsBytes);
+  const int slot_int4 = static_cast<int>(ch.slot_bytes / 16);
+  const int blocks =
+      std::max(1, std::min(ch.max_blocks, (n8 + kThreads - 1) / kThreads));
+  auto stream = at::cuda::getCurrentCUDAStream();
+  host_reduce_kernel_4_allgather<<<blocks, kThreads, 0, stream>>>(
+      reinterpret_cast<const int4*>(input.data_ptr()),
+      reinterpret_cast<int4*>(output.data_ptr()), n8, flags1, in_data,
+      ch.rank, slot_int4, ch.counters);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+
 // ============================================================================
 // 2-Rank Host-SHM Fused DCP=2 Q-Exchange & LSE-Combine+Gate
 // ============================================================================
@@ -985,7 +1077,7 @@ __global__ void __launch_bounds__(256) dcp2_host_combine_gate_kernel(
       }
       val = __half2float(__float2half_rn(val));
       const float g = __half2float(gptr[j]);
-      val *= __fdiv_rn(1.0f, 1.0f + exp2f(-g * 1.4426950408889634f));
+      val *= __fdiv_rn(1.0f, 1.0f + expf(-g));
       o_arr[j] = __float2half_rn(val);
     }
     *reinterpret_cast<uint2*>(optr) = *reinterpret_cast<const uint2*>(o_arr);
@@ -1197,6 +1289,9 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
   m.def(
       "host_reduce4_mode_out(Tensor(a!) output, Tensor input, int handle, "
       "int mode) -> ()");
+  m.def(
+      "host_reduce4_allgather_out(Tensor(a!) output, Tensor input, int handle) "
+      "-> ()");
   m.def("dcp2_host_open(str path, int rank, int max_m) -> int",
         &dcp2_host_open);
   m.def("dcp2_host_close(int handle) -> ()", &dcp2_host_close);
@@ -1215,6 +1310,7 @@ TORCH_LIBRARY_IMPL(_C, CUDA, m) {
   m.impl("host_reduce4_out", &host_reduce_out);
   m.impl("host_reduce4_sum2_out", &host_reduce_sum2_out);
   m.impl("host_reduce4_mode_out", &host_reduce_mode_out);
+  m.impl("host_reduce4_allgather_out", &host_reduce4_allgather_out);
   m.impl("dcp2_host_q_prep", &dcp2_host_q_prep);
   m.impl("dcp2_host_combine_gate", &dcp2_host_combine_gate);
 }

@@ -421,6 +421,8 @@ DECODE_KSPLIT_MAX_TOKENS = int(os.environ.get("VLLM_EXL3_KSPLIT_MAX_TOKENS", "48
 MAX_WORKSPACE_CHUNK_TOKENS = int(os.environ.get("VLLM_EXL3_CHUNK_TOKENS", "1024"))
 _DECODE_WS_MAX_TOKENS = int(os.environ.get("VLLM_EXL3_DECODE_WS_MAX_TOKENS", "192"))
 COMPACT_PREFILL = os.environ.get("VLLM_EXL3_COMPACT_PREFILL", "1") != "0"
+ZEROSYNC_COMPACT = os.environ.get("VLLM_EXL3_ZEROSYNC_COMPACT", "0") == "1"
+DECODE_GROUP_M16_MIN_TOKENS = int(os.environ.get("VLLM_EXL3_DECODE_M16_MIN_TOKENS", "999999"))
 _DECODE_WS_CACHE: dict[tuple[int, int, int, int, int, int], dict[str, torch.Tensor]] = {}
 
 
@@ -570,7 +572,9 @@ def exl3_moe_forward(
         xg = ba[: S * H * 2].view(torch.float16).view(S, H)
         xu = ba[S * H * 2 : 2 * S * H * 2].view(torch.float16).view(S, H)
         ops.exl3_moe_pre_out(xg, xu, x, topk_ids, w13_suh[0], w13_suh[1])
-        if T >= GROUP_MIN_TOKENS:
+        if T >= DECODE_GROUP_M16_MIN_TOKENS:
+            gexp, rows = exl3_group_slots(topk_ids, E, 16)
+        elif T >= GROUP_MIN_TOKENS:
             gexp, rows = exl3_group_slots(
                 topk_ids, E, 8, gexp_buf=ws["gexp"], rows_buf=ws["rows"]
             )
@@ -613,6 +617,58 @@ def exl3_moe_forward(
         group_m = 8
     else:
         group_m = 0
+
+    if (
+        ZEROSYNC_COMPACT
+        and COMPACT_PREFILL
+        and group_m > 0
+        and S <= 65535
+        and x.is_cuda
+        and not torch.cuda.is_current_stream_capturing()
+        and hasattr(torch.ops._C, "exl3_moe_compact_group_out")
+        and hasattr(torch.ops._C, "exl3_moe_pre_compact_async_out")
+        and hasattr(torch.ops._C, "exl3_moe_mid_compact_async_out")
+        and hasattr(torch.ops._C, "exl3_moe_post_compact_out")
+    ):
+        # Upper-bound compact capacity: for EP4, active slots are ~S/4; cap at S for 100% skew safety
+        S_cap = S
+        max_g = S_cap // group_m + min(E, S_cap)
+        active_toks = torch.empty((S_cap,), dtype=torch.int32, device=x.device)
+        active_eids = torch.empty((S_cap,), dtype=torch.int32, device=x.device)
+        slot_to_compact = torch.empty((S,), dtype=torch.int32, device=x.device)
+        d_s_act = torch.empty((1,), dtype=torch.int32, device=x.device)
+        gexp = torch.empty((max_g,), dtype=torch.int32, device=x.device)
+        rows = torch.empty((max_g, group_m), dtype=torch.int32, device=x.device)
+        torch.ops._C.exl3_moe_compact_group_out(
+            active_toks, active_eids, slot_to_compact, d_s_act, gexp, rows, topk_ids, E
+        )
+        xg = torch.empty((S_cap, H), **f16)
+        xu = torch.empty((S_cap, H), **f16)
+        torch.ops._C.exl3_moe_pre_compact_async_out(
+            xg, xu, x, active_toks, active_eids, d_s_act, w13_suh[0], w13_suh[1]
+        )
+        yg = torch.empty((S_cap, inter), **f32)
+        yu = torch.empty((S_cap, inter), **f32)
+        ops.exl3_moe_gemv_out(
+            yg, yu, xg, xu, w13_trellis[0], w13_trellis[1], gexp, rows, colmajor, codebook
+        )
+        del xg, xu
+        hd = torch.empty((S_cap, inter), **f16)
+        torch.ops._C.exl3_moe_mid_compact_async_out(
+            hd, yg, yu, active_eids, d_s_act, w13_svh[0], w13_svh[1], w2_suh, 0.0
+        )
+        del yg, yu
+        yd = torch.empty((S_cap, H), **f32)
+        ops.exl3_moe_gemv_out(
+            yd, None, hd, None, w2_trellis, None, gexp, rows, colmajor, codebook
+        )
+        del hd
+        out = torch.empty((T, H), **f32)
+        torch.ops._C.exl3_moe_post_compact_out(
+            out, yd, slot_to_compact, topk_ids, topk_weights, w2_svh
+        )
+        del yd
+        return out
 
     if (
         COMPACT_PREFILL

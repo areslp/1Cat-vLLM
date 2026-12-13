@@ -78,25 +78,25 @@ __global__ void mqa_multiquery(
   const int req = blockIdx.y, nreq = gridDim.y;
   const long long length = lengths[req];
 
-  __shared__ int s_first[2], s_count[2], s_end[2];
-  __shared__ int s_row_vis[64];
-  if (warp < 2) {
-    const int row = threadIdx.x;
+  __shared__ int s_first[4], s_count[4], s_end[4];
+  __shared__ int s_row_vis[256];
+  {
     int my_first = m, my_count = 0, my_end = 0;
-    if (row < m) {
+    for (int row = threadIdx.x; row < m; row += 128) {
       const int owner = requests[row];
       if (owner != req) {
         s_row_vis[row] = 0;
         if (req == 0 && blockIdx.x == 0 && (owner < 0 || owner >= nreq))
           visible[row] = 0;
       } else {
-        my_first = row;
-        my_count = 1;
+        if (row < my_first) my_first = row;
+        my_count += 1;
         const long long prefix = positions[row] + 1;
         const long long causal = prefix < length ? prefix : length;
         const int n = causal / compress;
-        my_end = max(0, min(n, columns));
-        s_row_vis[row] = my_end;
+        const int row_end = max(0, min(n, columns));
+        if (row_end > my_end) my_end = row_end;
+        s_row_vis[row] = row_end;
         if (blockIdx.x == 0) visible[row] = n;
       }
     }
@@ -113,9 +113,9 @@ __global__ void mqa_multiquery(
     }
   }
   __syncthreads();
-  const int first = min(s_first[0], s_first[1]);
-  const int count = s_count[0] + s_count[1];
-  const int end = max(s_end[0], s_end[1]);
+  const int first = min(min(s_first[0], s_first[1]), min(s_first[2], s_first[3]));
+  const int count = s_count[0] + s_count[1] + s_count[2] + s_count[3];
+  const int end = max(max(s_end[0], s_end[1]), max(s_end[2], s_end[3]));
   if (!count || blockIdx.x * 32 >= end) return;
 
   table += static_cast<int64_t>(req) * st0;
@@ -918,10 +918,10 @@ void validate_mqa_inputs(const torch::Tensor& scores,
                          const torch::Tensor& lengths, double divisor,
                          int64_t compress) {
   TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kHalf && q.dim() == 3 &&
-                  q.size(0) > 0 && q.size(0) <= 64 && q.size(1) == 4 &&
+                  q.size(0) > 0 && q.size(0) <= 256 && q.size(1) == 4 &&
                   q.size(2) == 128 && table.dim() == 2 && table.size(0) >= 1 &&
                   table.size(0) <= 65535,
-              "Shared-key MQA requires FP16 M1..64/H4/D128");
+              "Shared-key MQA requires FP16 M1..256/H4/D128");
   const int m = q.size(0);
   TORCH_CHECK(cache.dim() == 4 && cache.size(2) == 1 && cache.size(3) == 128 &&
                   cache.scalar_type() == at::kHalf &&
