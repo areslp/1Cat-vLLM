@@ -269,6 +269,47 @@ direct_register_custom_op(
 )
 
 
+def _pp1444_moe_forward_overlap(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_experts_input: torch.Tensor | None,
+    input_ids: torch.Tensor | None,
+    layer_name: _layer_name_type,
+    og_hidden_dim: int,
+    routed_hidden_dim: int,
+) -> torch.Tensor:
+    layer = get_layer_from_name(_resolve_layer_name(layer_name))
+    return layer.runner._pp1444_overlap_or_standard_impl(
+        layer,
+        hidden_states,
+        router_logits,
+        shared_experts_input,
+        input_ids,
+        og_hidden_dim,
+        routed_hidden_dim,
+    )
+
+
+def _pp1444_moe_forward_overlap_fake(
+    hidden_states: torch.Tensor,
+    router_logits: torch.Tensor,
+    shared_experts_input: torch.Tensor | None,
+    input_ids: torch.Tensor | None,
+    layer_name: _layer_name_type,
+    og_hidden_dim: int,
+    routed_hidden_dim: int,
+) -> torch.Tensor:
+    return hidden_states.new_empty((*hidden_states.shape[:-1], og_hidden_dim))
+
+
+direct_register_custom_op(
+    op_name="pp1444_moe_forward_overlap",
+    op_func=_pp1444_moe_forward_overlap,
+    fake_impl=_pp1444_moe_forward_overlap_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
 def _unpack(
     result: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
 ) -> tuple[torch.Tensor | None, torch.Tensor]:
@@ -854,83 +895,149 @@ class MoERunner(MoERunnerInterface):
             None if shared is None else shared[..., :hidden_dim]
         )
 
-    def _pp1444_forward_overlap(
+    def _pp1444_overlap_or_standard_impl(
         self,
+        layer: torch.nn.Module,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
-        input_ids: torch.Tensor | None = None,
-    ) -> torch.Tensor | None:
+        shared_experts_input: torch.Tensor | None,
+        input_ids: torch.Tensor | None,
+        og_hidden_dim: int,
+        routed_hidden_dim: int,
+    ) -> torch.Tensor:
+        hidden_dim_was_padded = hidden_states.shape[-1] > routed_hidden_dim
         if (
-            not _PP1444_PREFILL_OVERLAP
-            or hidden_states.ndim != 2
-            or hidden_states.shape[0] < _PP1444_PREFILL_OVERLAP_MIN_TOKENS
-            or self.moe_config.is_sequence_parallel
-            or self._fused_output_is_reduced
-            or getattr(self, "output_transform", None) is not None
-            or isinstance(self.router, ZeroExpertRouter)
-            or not (self.moe_config.tp_size > 1 or self.moe_config.ep_size > 1)
-            or torch.cuda.is_current_stream_capturing()
-            or torch.compiler.is_compiling()
+            hidden_states.ndim == 2
+            and hidden_states.shape[0] >= _PP1444_PREFILL_OVERLAP_MIN_TOKENS
+            and hidden_states.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
         ):
-            return None
-        dev_comm = getattr(get_tp_group(), "device_communicator", None)
-        pynccl_comm = getattr(dev_comm, "pynccl_comm", None)
-        if dev_comm is None or pynccl_comm is None or pynccl_comm.disabled:
-            return None
+            dev_comm = getattr(get_tp_group(), "device_communicator", None)
+            pynccl_comm = getattr(dev_comm, "pynccl_comm", None)
+            T = hidden_states.shape[0]
+            half = (T // 2) & ~15
+            if (
+                dev_comm is not None
+                and pynccl_comm is not None
+                and not pynccl_comm.disabled
+                and half >= 1536
+                and (T - half) >= 1536
+            ):
+                logger.info_once(
+                    "PP1444 dual-stream MoE prefill overlap active (T=%d, half=%d)",
+                    T,
+                    half,
+                )
+                dev = hidden_states.device
+                state = _PP1444_OVERLAP_STATE.get(dev)
+                if state is None:
+                    state = (
+                        torch.cuda.Stream(device=dev),
+                        torch.cuda.Event(),
+                        torch.cuda.Event(),
+                        torch.cuda.Event(),
+                    )
+                    _PP1444_OVERLAP_STATE[dev] = state
+                comm_stream, ev0, ev1, ev_done = state
+                main_stream = torch.cuda.current_stream(dev)
 
-        dev = hidden_states.device
-        state = _PP1444_OVERLAP_STATE.get(dev)
-        if state is None:
-            state = (
-                torch.cuda.Stream(device=dev),
-                torch.cuda.Event(),
-                torch.cuda.Event(),
-                torch.cuda.Event(),
+                # Microbatch 0 compute on main_stream
+                hs0 = hidden_states[:half]
+                rl0 = router_logits[:half]
+                sh_in0 = (
+                    shared_experts_input[:half]
+                    if shared_experts_input is not None
+                    else None
+                )
+                ids0 = input_ids[:half] if input_ids is not None else None
+                sh0, fu0 = _unpack(
+                    self._forward_impl(layer, hs0, rl0, sh_in0, ids0)
+                )
+                if sh0 is not None and hidden_dim_was_padded:
+                    fu0 = fu0[..., :routed_hidden_dim]
+                sh0, fu0 = self._maybe_apply_routed_scale_to_output(sh0, fu0)
+                part0 = (sh0 + fu0) if sh0 is not None else fu0.clone()
+                if not part0.is_contiguous():
+                    part0 = part0.contiguous()
+                out = torch.empty(
+                    (T, part0.shape[-1]), dtype=part0.dtype, device=dev
+                )
+                ev0.record(main_stream)
+
+                # Launch AllReduce(part0) asynchronously on comm_stream while main_stream runs Microbatch 1
+                comm_stream.wait_event(ev0)
+                part0.record_stream(comm_stream)
+                out.record_stream(comm_stream)
+                dev_comm.all_reduce_on_stream(part0, out[:half], comm_stream)
+
+                # Microbatch 1 compute on main_stream (overlaps with AR(part0) at ~81% on PCIe V100)
+                hs1 = hidden_states[half:]
+                rl1 = router_logits[half:]
+                sh_in1 = (
+                    shared_experts_input[half:]
+                    if shared_experts_input is not None
+                    else None
+                )
+                ids1 = input_ids[half:] if input_ids is not None else None
+                sh1, fu1 = _unpack(
+                    self._forward_impl(layer, hs1, rl1, sh_in1, ids1)
+                )
+                if sh1 is not None and hidden_dim_was_padded:
+                    fu1 = fu1[..., :routed_hidden_dim]
+                sh1, fu1 = self._maybe_apply_routed_scale_to_output(sh1, fu1)
+                part1 = (sh1 + fu1) if sh1 is not None else fu1.clone()
+                if not part1.is_contiguous():
+                    part1 = part1.contiguous()
+                ev1.record(main_stream)
+
+                comm_stream.wait_event(ev1)
+                part1.record_stream(comm_stream)
+                dev_comm.all_reduce_on_stream(part1, out[half:], comm_stream)
+                ev_done.record(comm_stream)
+                main_stream.wait_event(ev_done)
+                return out[..., :og_hidden_dim]
+
+        # Standard path (decode / CUDA graph capture / small prefill chunks)
+        shared_output, fused_output = _unpack(
+            self._forward_impl(
+                layer,
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids,
             )
-            _PP1444_OVERLAP_STATE[dev] = state
-        comm_stream, ev0, ev1, ev_done = state
-        main_stream = torch.cuda.current_stream(dev)
-
-        T = hidden_states.shape[0]
-        half = (T // 2) & ~15
-        if half < 1536 or (T - half) < 1536:
-            return None
-
-        # Microbatch 0 compute on main_stream
-        ids0 = input_ids[:half] if input_ids is not None else None
-        sh0, fu0, og_hidden_dim = self._forward_outputs(
-            hidden_states[:half], router_logits[:half], ids0
         )
-        part0 = (sh0 + fu0) if sh0 is not None else fu0
-        if not part0.is_contiguous():
-            part0 = part0.contiguous()
-        out = torch.empty(
-            (T, part0.shape[-1]), dtype=part0.dtype, device=dev
+        if shared_output is not None and hidden_dim_was_padded:
+            fused_output = fused_output[..., :routed_hidden_dim]
+        shared_output, fused_output = self._maybe_apply_routed_scale_to_output(
+            shared_output, fused_output
         )
-        ev0.record(main_stream)
-
-        # Launch AllReduce(part0) asynchronously on comm_stream while main_stream runs Microbatch 1
-        comm_stream.wait_event(ev0)
-        part0.record_stream(comm_stream)
-        out.record_stream(comm_stream)
-        dev_comm.all_reduce_on_stream(part0, out[:half], comm_stream)
-
-        # Microbatch 1 compute on main_stream (overlaps with AR(part0) at ~81% on PCIe V100)
-        ids1 = input_ids[half:] if input_ids is not None else None
-        sh1, fu1, _ = self._forward_outputs(
-            hidden_states[half:], router_logits[half:], ids1
+        result = self._maybe_sm70_moe_sum2_allreduce(
+            shared_output, fused_output, og_hidden_dim
         )
-        part1 = (sh1 + fu1) if sh1 is not None else fu1
-        if not part1.is_contiguous():
-            part1 = part1.contiguous()
-        ev1.record(main_stream)
-
-        comm_stream.wait_event(ev1)
-        part1.record_stream(comm_stream)
-        dev_comm.all_reduce_on_stream(part1, out[half:], comm_stream)
-        ev_done.record(comm_stream)
-        main_stream.wait_event(ev_done)
-        return out[..., :og_hidden_dim]
+        if result is not None:
+            result = _sm70_dump_moe_runner_tensor(
+                result,
+                "moe_sum2_output",
+                self.layer_name,
+            )
+            return result
+        result = (
+            shared_output + fused_output
+            if shared_output is not None
+            else fused_output
+        )
+        result = _sm70_dump_moe_runner_tensor(
+            result,
+            "moe_added_output",
+            self.layer_name,
+        )
+        result = self._maybe_reduce_final_output(result, og_hidden_dim)
+        return _sm70_dump_moe_runner_tensor(
+            result,
+            "moe_final_output",
+            self.layer_name,
+        )
 
     def forward(
         self,
@@ -938,10 +1045,36 @@ class MoERunner(MoERunnerInterface):
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if _PP1444_PREFILL_OVERLAP:
-            ov = self._pp1444_forward_overlap(hidden_states, router_logits, input_ids)
-            if ov is not None:
-                return ov
+        if (
+            _PP1444_PREFILL_OVERLAP
+            and self._shared_experts is not None
+            and not current_platform.is_tpu()
+            and not current_platform.is_cpu()
+            and not self.moe_config.is_sequence_parallel
+            and not self._fused_output_is_reduced
+            and getattr(self, "output_transform", None) is None
+            and getattr(self, "routed_input_transform", None) is None
+            and getattr(self, "routed_output_transform", None) is None
+            and not isinstance(self.router, ZeroExpertRouter)
+            and (self.moe_config.tp_size > 1 or self.moe_config.ep_size > 1)
+        ):
+            hidden_states_tr, shared_experts_input = self.apply_routed_input_transform(
+                hidden_states
+            )
+            routed_hidden_dim = hidden_states_tr.shape[-1]
+            hidden_states_pad, og_hidden_dim = self._maybe_pad_hidden_states(
+                shared_experts_input,
+                hidden_states_tr,
+            )
+            return torch.ops.vllm.pp1444_moe_forward_overlap(
+                hidden_states_pad,
+                router_logits,
+                shared_experts_input,
+                input_ids,
+                self._encode_layer_name(),
+                og_hidden_dim,
+                routed_hidden_dim,
+            )
         shared_output, fused_output, og_hidden_dim = self._forward_outputs(
             hidden_states, router_logits, input_ids
         )
