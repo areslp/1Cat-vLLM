@@ -1507,8 +1507,8 @@ __global__ __launch_bounds__(256, 2) void qsa_input_8w_packed_m8_kernel(
 #undef GDN_MMA
 
 void dense_batch(torch::Tensor output, torch::Tensor x, torch::Tensor weight) {
-  TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(0) >= 2 && x.size(0) <= 64,
-              "Qwen3.8 dense batch requires CUDA M2..64");
+  TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(0) >= 2 && x.size(0) <= 256,
+              "Qwen3.8 dense batch requires CUDA M2..256");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* props = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(props->major == 7 && props->minor == 0, "SM70 required");
@@ -1562,8 +1562,8 @@ void gdn_input_batch(torch::Tensor qkv, torch::Tensor z, torch::Tensor b,
                      torch::Tensor a, torch::Tensor x, torch::Tensor qw,
                      torch::Tensor bw) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(1) == 2560 &&
-                  x.size(0) >= 2 && x.size(0) <= 64,
-              "Qwen3.8 batched GDN requires CUDA [2..64, 2560] input");
+                  x.size(0) >= 2 && x.size(0) <= 256,
+              "Qwen3.8 batched GDN requires CUDA [2..256, 2560] input");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* properties = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(properties->major == 7 && properties->minor == 0,
@@ -1611,7 +1611,7 @@ void gdn_input_batch(torch::Tensor qkv, torch::Tensor z, torch::Tensor b,
     else if (m <= 40)
       launch(packed_tag, std::integral_constant<int, 5>{}, 1);
     else
-      launch(packed_tag, std::integral_constant<int, 4>{}, 2);
+      launch(packed_tag, std::integral_constant<int, 4>{}, (m + 31) / 32);
   };
   if (packed)
     dispatch_m(std::true_type{});
@@ -1623,8 +1623,8 @@ void gdn_input_batch(torch::Tensor qkv, torch::Tensor z, torch::Tensor b,
 void qsa_input_batch(torch::Tensor qkv, torch::Tensor idx_qk, torch::Tensor x,
                      torch::Tensor qw, torch::Tensor iw) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(1) == 2560 &&
-                  x.size(0) >= 2 && x.size(0) <= 64,
-              "Qwen3.8 batched QSA requires CUDA [2..64, 2560] input");
+                  x.size(0) >= 2 && x.size(0) <= 256,
+              "Qwen3.8 batched QSA requires CUDA [2..256, 2560] input");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* properties = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(properties->major == 7 && properties->minor == 0,
@@ -1668,7 +1668,7 @@ void qsa_input_batch(torch::Tensor qkv, torch::Tensor idx_qk, torch::Tensor x,
     else if (m <= 40)
       launch(packed_tag, std::integral_constant<int, 5>{}, 1);
     else
-      launch(packed_tag, std::integral_constant<int, 4>{}, 2);
+      launch(packed_tag, std::integral_constant<int, 4>{}, (m + 31) / 32);
   };
   if (packed)
     dispatch_m(std::true_type{});
@@ -1718,7 +1718,7 @@ void router_batch(torch::Tensor output, torch::Tensor x, torch::Tensor packed) {
     else if (m <= 40)
       launch(rm_tag, std::integral_constant<int, 5>{}, 1);
     else
-      launch(rm_tag, std::integral_constant<int, 4>{}, 2);
+      launch(rm_tag, std::integral_constant<int, 4>{}, (m + 31) / 32);
   };
   if (row_major)
     dispatch_m(std::true_type{});
@@ -1730,7 +1730,7 @@ void router_batch(torch::Tensor output, torch::Tensor x, torch::Tensor packed) {
 void shared_up_batch(torch::Tensor output, torch::Tensor partial,
                      torch::Tensor x, torch::Tensor packed) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(1) == 2560 &&
-                  x.size(0) >= 2 && x.size(0) <= 64,
+                  x.size(0) >= 2 && x.size(0) <= 256,
               "Shared expert batch projection requires K2560 and valid M");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* props = at::cuda::getCurrentDeviceProperties();
@@ -1834,9 +1834,9 @@ void shared_down_gated(torch::Tensor out, torch::Tensor hidden_x,
                        torch::Tensor act_out, torch::Tensor down_w,
                        torch::Tensor gate_w) {
   TORCH_CHECK(hidden_x.is_cuda() && hidden_x.dim() == 2 &&
-                  hidden_x.size(0) >= 1 && hidden_x.size(0) <= 64 &&
+                  hidden_x.size(0) >= 1 && hidden_x.size(0) <= 256 &&
                   hidden_x.size(1) == 2560,
-              "Shared down+gate requires CUDA [1..64, 2560] hidden_x");
+              "Shared down+gate requires CUDA [1..256, 2560] hidden_x");
   const c10::cuda::CUDAGuard guard(hidden_x.device());
   const auto* props = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(props->major == 7 && props->minor == 0, "SM70 required");
@@ -1881,7 +1881,7 @@ void shared_down_gated(torch::Tensor out, torch::Tensor hidden_x,
           <<<dim3(80, 1), 64, 0, stream>>>(hx, ao, dw, gw, op, m);
     } else {
       shared_down_gated_batch_kernel<160, 4>
-          <<<dim3(80, 2), 64, 0, stream>>>(hx, ao, dw, gw, op, m);
+          <<<dim3(80, (m + 31) / 32), 64, 0, stream>>>(hx, ao, dw, gw, op, m);
     }
   } else {
     auto launch = [&](auto k_tag) {

@@ -478,7 +478,7 @@ def _qwen38_sm70_shared_gate_mul(
 ) -> torch.Tensor:
     if _shared_batch_runtime_ok(source):
         out = torch.empty_like(source)
-        torch.ops._C.qwen38_shared_gate_mul_sm70_out(out, logits, source)
+        _sm70_c_op("qwen38_shared_gate_mul_sm70_out")(out, logits, source)
         return out
     return torch.sigmoid(logits) * source
 
@@ -548,7 +548,7 @@ def _qwen38_sm70_shared_down_gated(
         and down_out.data_ptr() % 16 == 0
         and hasattr(torch.ops._C, "qwen38_shared_gate_dot_mul_sm70_out")
     ):
-        torch.ops._C.qwen38_shared_gate_dot_mul_sm70_out(down_out, x, gate_weight)
+        _sm70_c_op("qwen38_shared_gate_dot_mul_sm70_out")(down_out, x, gate_weight)
         return down_out
     gate_logits = torch.nn.functional.linear(x, gate_weight)
     return _qwen38_sm70_shared_gate_mul(gate_logits, down_out)
