@@ -498,7 +498,8 @@ def _qwen38_sm70_fp16_fused_hc(
                 x2d, packed_down, packed_up, partials, lora, block, injection
             )
             logger.info_once(
-                "SM70 zero-VRAM in-place packed MMA884 HC enabled (PP1444, M=1..192)."
+                "SM70 zero-VRAM in-place packed MMA884 HC enabled (PP1444, M=1..%d).",
+                _PP1444_HC_INPLACE_MAX_M,
             )
             return block.reshape(*x.shape[:-1], _HC_DIM), injection.reshape(*x.shape[:-1], _HC_COUNT)
         # Prefill or fallback: unpack into single shared 13.4 MB scratch buffer (~20us/layer, diff=0.0)

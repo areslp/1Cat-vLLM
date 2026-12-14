@@ -215,7 +215,8 @@ def _sm70_mtp_cudagraph_capture_sizes(
     decode_query_len: int,
 ) -> list[int]:
     """Return exact SM70 MTP verifier token shapes for production requests."""
-    max_graph_reqs = min(max(int(max_num_seqs), 1), 16)
+    _mtp_cg_cap = max(int(os.environ.get("VLLM_PP1444_MAX_MTP_CG_REQS", "16") or "16"), 1)
+    max_graph_reqs = min(max(int(max_num_seqs), 1), _mtp_cg_cap)
     request_sizes = {
         size for size in _SM70_MTP_CUDAGRAPH_REQUEST_SIZES if size <= max_graph_reqs
     }

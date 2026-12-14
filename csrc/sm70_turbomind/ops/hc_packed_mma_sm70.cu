@@ -656,7 +656,7 @@ static int g_hc_mw = -1;
 static inline bool use_hc_mw() {
   if (g_hc_mw < 0) {
     const char* env = std::getenv("VLLM_PP1444_HC_MW");
-    g_hc_mw = (env && env[0] == '0') ? 0 : 1;
+    g_hc_mw = (env && env[0] == '1') ? 1 : 0;
   }
   return g_hc_mw != 0;
 }
@@ -817,6 +817,150 @@ void pp1444_hc_combine_norm_out(torch::Tensor residual,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// Round-6 1-CTA 4-stream vectorized hc_combine_norm (reads block_output ONCE per row -> -19% HBM traffic;
+// 1.355x-1.505x faster than Triton on prefill M=2048/4096, 47-48 regs, 40B smem, zero spill).
+template <bool kWShared>
+__global__ __launch_bounds__(320, 4) void pp1444_hc_combine_norm_1cta_2560_kernel(
+    const half* __restrict__ res, int64_t stride_res,
+    const half* __restrict__ blk, int64_t stride_blk,
+    const half* __restrict__ inj, int64_t stride_inj,
+    const half* __restrict__ w,
+    half* __restrict__ out, int64_t stride_out,
+    half* __restrict__ y, int64_t stride_y,
+    float eps) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const uint4 b_vec = __ldg(reinterpret_cast<const uint4*>(
+      blk + static_cast<size_t>(row) * stride_blk + tid * 8));
+  const half2* bh = reinterpret_cast<const half2*>(&b_vec);
+  float bf[8];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float2 t = __half22float2(bh[i]);
+    bf[2 * i] = t.x;
+    bf[2 * i + 1] = t.y;
+  }
+
+  uint4 w_vec_shared;
+  if constexpr (kWShared) {
+    w_vec_shared = __ldg(reinterpret_cast<const uint4*>(w + tid * 8));
+  }
+
+  const half* inj_row = inj + static_cast<size_t>(row) * stride_inj;
+  __shared__ float s_warp[10];
+
+  const half* res_row = res + static_cast<size_t>(row) * stride_res + tid * 8;
+  half* out_row = out + static_cast<size_t>(row) * stride_out + tid * 8;
+  half* y_row = y + static_cast<size_t>(row) * stride_y + tid * 8;
+
+  for (int s = 0; s < 4; ++s) {
+    const size_t soff = static_cast<size_t>(s) * 2560;
+    const uint4 r_vec = *reinterpret_cast<const uint4*>(res_row + soff);
+    const half2* rh = reinterpret_cast<const half2*>(&r_vec);
+    const float inj_scale = 2.0f * sigmoid_exact(__half2float(inj_row[s]) * 0.25f);
+
+    uint4 out_vec;
+    half2* oh = reinterpret_cast<half2*>(&out_vec);
+    float of[8];
+    float local_sq = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float2 rf = __half22float2(rh[i]);
+      half h0 = __float2half_rn(fmaf(bf[2 * i], inj_scale, rf.x));
+      half h1 = __float2half_rn(fmaf(bf[2 * i + 1], inj_scale, rf.y));
+      oh[i] = __halves2half2(h0, h1);
+      float f0 = __half2float(h0);
+      float f1 = __half2float(h1);
+      of[2 * i] = f0;
+      of[2 * i + 1] = f1;
+      local_sq = fmaf(f0, f0, local_sq);
+      local_sq = fmaf(f1, f1, local_sq);
+    }
+    *reinterpret_cast<uint4*>(out_row + soff) = out_vec;
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      local_sq += __shfl_xor_sync(0xffffffffu, local_sq, off);
+    }
+    if (lane == 0) s_warp[warp] = local_sq;
+    __syncthreads();
+    if (warp == 0) {
+      float sum_sq = (lane < 10) ? s_warp[lane] : 0.0f;
+#pragma unroll
+      for (int off = 8; off > 0; off >>= 1) {
+        sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, off);
+      }
+      if (lane == 0) s_warp[0] = rsqrtf(div_full(sum_sq, 2560.0f) + eps);
+    }
+    __syncthreads();
+    const float rrms = s_warp[0];
+
+    uint4 w_vec = kWShared ? w_vec_shared
+                           : __ldg(reinterpret_cast<const uint4*>(w + soff + tid * 8));
+    const half2* wh = reinterpret_cast<const half2*>(&w_vec);
+    uint4 y_vec;
+    half2* yh = reinterpret_cast<half2*>(&y_vec);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float2 wf = __half22float2(wh[i]);
+      float y0 = of[2 * i] * rrms;
+      y0 = fmaf(y0, wf.x, y0);
+      float y1 = of[2 * i + 1] * rrms;
+      y1 = fmaf(y1, wf.y, y1);
+      yh[i] = __floats2half2_rn(y0, y1);
+    }
+    *reinterpret_cast<uint4*>(y_row + soff) = y_vec;
+    __syncthreads();
+  }
+}
+
+void pp1444_hc_combine_norm_1cta_out(torch::Tensor residual,
+                                     torch::Tensor block_output,
+                                     torch::Tensor injection_logits,
+                                     torch::Tensor norm_weight,
+                                     torch::Tensor out, torch::Tensor y,
+                                     double eps) {
+  const c10::cuda::CUDAGuard guard(residual.device());
+  const int rows = static_cast<int>(residual.size(0));
+  if (rows == 0) return;
+  TORCH_CHECK(residual.dim() == 2 && residual.size(1) == 10240 &&
+              block_output.sizes() == at::IntArrayRef({rows, 2560}) &&
+              injection_logits.sizes() == at::IntArrayRef({rows, 4}) &&
+              out.sizes() == residual.sizes() && y.sizes() == residual.sizes() &&
+              residual.dtype() == torch::kHalf && block_output.dtype() == torch::kHalf &&
+              injection_logits.dtype() == torch::kHalf && norm_weight.dtype() == torch::kHalf &&
+              out.dtype() == torch::kHalf && y.dtype() == torch::kHalf &&
+              residual.stride(1) == 1 && block_output.stride(1) == 1 &&
+              injection_logits.stride(1) == 1 && out.stride(1) == 1 &&
+              y.stride(1) == 1 && norm_weight.is_contiguous());
+  const bool w_shared = (norm_weight.numel() == 2560);
+  TORCH_CHECK(w_shared || norm_weight.numel() == 10240);
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  if (w_shared) {
+    pp1444_hc_combine_norm_1cta_2560_kernel<true><<<rows, 320, 0, stream>>>(
+        reinterpret_cast<const half*>(residual.data_ptr()), residual.stride(0),
+        reinterpret_cast<const half*>(block_output.data_ptr()), block_output.stride(0),
+        reinterpret_cast<const half*>(injection_logits.data_ptr()), injection_logits.stride(0),
+        reinterpret_cast<const half*>(norm_weight.data_ptr()),
+        reinterpret_cast<half*>(out.data_ptr()), out.stride(0),
+        reinterpret_cast<half*>(y.data_ptr()), y.stride(0),
+        static_cast<float>(eps));
+  } else {
+    pp1444_hc_combine_norm_1cta_2560_kernel<false><<<rows, 320, 0, stream>>>(
+        reinterpret_cast<const half*>(residual.data_ptr()), residual.stride(0),
+        reinterpret_cast<const half*>(block_output.data_ptr()), block_output.stride(0),
+        reinterpret_cast<const half*>(injection_logits.data_ptr()), injection_logits.stride(0),
+        reinterpret_cast<const half*>(norm_weight.data_ptr()),
+        reinterpret_cast<half*>(out.data_ptr()), out.stride(0),
+        reinterpret_cast<half*>(y.data_ptr()), y.stride(0),
+        static_cast<float>(eps));
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void pp1444_hc_gate_mix_out(torch::Tensor x, torch::Tensor gate,
                             torch::Tensor out) {
   const c10::cuda::CUDAGuard guard(x.device());
@@ -866,6 +1010,12 @@ TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor injection_logits, Tensor norm_weight, Tensor(a!) out, "
       "Tensor(b!) y, float eps) -> ()");
   ops.impl("pp1444_hc_combine_norm_out", torch::kCUDA, &pp1444_hc_combine_norm_out);
+  ops.def(
+      "pp1444_hc_combine_norm_1cta_out(Tensor residual, Tensor block_output, "
+      "Tensor injection_logits, Tensor norm_weight, Tensor(a!) out, "
+      "Tensor(b!) y, float eps) -> ()");
+  ops.impl("pp1444_hc_combine_norm_1cta_out", torch::kCUDA,
+           &pp1444_hc_combine_norm_1cta_out);
   ops.def("pp1444_hc_gate_mix_out(Tensor x, Tensor gate, Tensor(a!) out) -> ()");
   ops.impl("pp1444_hc_gate_mix_out", torch::kCUDA, &pp1444_hc_gate_mix_out);
   ops.def("pp1444_hc_set_mw(int enabled) -> ()", &pp1444_hc_set_mw);

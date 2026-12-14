@@ -51,7 +51,12 @@ class HostReduceCommunicator:
         self.rank = dist.get_rank(group)
         self.world_size = dist.get_world_size(group)
         self.handle: int | None = None
+        self.dma_handle: int | None = None
         self.has_sum2: bool = hasattr(torch.ops._C, "host_reduce4_sum2_out")
+        self.dma_min_bytes: int = int(os.environ.get("VLLM_HOST_REDUCE_DMA_MIN_BYTES", "0") or "0")
+        self.dma_max_bytes: int = int(os.environ.get("VLLM_HOST_REDUCE_DMA_MAX_BYTES", "67108864") or "67108864")
+        self.dma_chunk_bytes: int = int(os.environ.get("VLLM_HOST_REDUCE_DMA_CHUNK_BYTES", "1048576") or "1048576")
+        self.dma_nt_store: int = int(os.environ.get("VLLM_HOST_REDUCE_DMA_NT_STORE", "0") or "0")
         self.status: dict[str, Any] = {
             "enabled": False,
             "reason": None,
@@ -129,7 +134,38 @@ class HostReduceCommunicator:
                 os.unlink(paths[0])
             except FileNotFoundError:
                 pass
-        self.status.update(dtype="float16", transport="pinned_host_memory")
+        if (
+            self.world_size == 4
+            and self.dma_min_bytes > 0
+            and hasattr(torch.ops._C, "host_reduce_dma_v2_open")
+            and hasattr(torch.ops._C, "host_reduce_dma_v2_out")
+        ):
+            dma_paths = [f"/dev/shm/vllm_host_reduce_dma2x2_{uuid.uuid4().hex}"]
+            dist.broadcast_object_list(
+                dma_paths, src=dist.get_global_rank(self.group, 0), group=self.group
+            )
+            with torch.accelerator.device_index(self.device.index):
+                for r in range(self.world_size):
+                    if self.rank == r:
+                        self.dma_handle = torch.ops._C.host_reduce_dma_v2_open(
+                            dma_paths[0], self.rank
+                        )
+                    dist.barrier(group=self.group)
+            dist.barrier(group=self.group)
+            if self.rank == 0:
+                for suf in (".s0", ".s1"):
+                    try:
+                        os.unlink(dma_paths[0] + suf)
+                    except FileNotFoundError:
+                        pass
+        self.status.update(
+            dtype="float16",
+            transport="pinned_host_memory",
+            dma_v2_enabled=self.dma_handle is not None,
+            dma_min_bytes=self.dma_min_bytes,
+            dma_chunk_bytes=self.dma_chunk_bytes,
+            dma_nt_store=self.dma_nt_store,
+        )
 
     def rejection_reason(self, tensor: torch.Tensor) -> str | None:
         if not self.status["enabled"]:
@@ -145,15 +181,37 @@ class HostReduceCommunicator:
             return "requires_16_byte_alignment"
         return None
 
+    def dma_rejection_reason(self, tensor: torch.Tensor) -> str | None:
+        if self.dma_handle is None or not self.status["enabled"]:
+            return "dma_v2_disabled"
+        if tensor.dtype != torch.float16:
+            return "fp16_input_required"
+        if tensor.device != self.device or not tensor.is_contiguous():
+            return "requires_contiguous_local_cuda_input"
+        nbytes = tensor.numel() * tensor.element_size()
+        if not (self.dma_min_bytes <= nbytes <= self.dma_max_bytes) or nbytes % 16:
+            return "payload_outside_dma_range"
+        if tensor.data_ptr() % 16:
+            return "requires_16_byte_alignment"
+        if torch.cuda.is_current_stream_capturing():
+            return "cuda_graph_capture"
+        return None
+
     def all_reduce(self, tensor: torch.Tensor) -> torch.Tensor | None:
-        if self.rejection_reason(tensor) is not None:
-            return None
-        output = torch.empty_like(tensor)
-        if self.world_size == 4:
-            torch.ops._C.host_reduce4_out(output, tensor, self.handle)
-        else:
-            torch.ops._C.host_reduce_out(output, tensor, self.handle)
-        return output
+        if self.rejection_reason(tensor) is None:
+            output = torch.empty_like(tensor)
+            if self.world_size == 4:
+                torch.ops._C.host_reduce4_out(output, tensor, self.handle)
+            else:
+                torch.ops._C.host_reduce_out(output, tensor, self.handle)
+            return output
+        if self.dma_rejection_reason(tensor) is None:
+            output = torch.empty_like(tensor)
+            torch.ops._C.host_reduce_dma_v2_out(
+                output, tensor, self.dma_handle, self.dma_chunk_bytes, self.dma_nt_store
+            )
+            return output
+        return None
 
     def all_gather(self, tensor: torch.Tensor, dim: int = -1) -> torch.Tensor | None:
         if (
@@ -206,6 +264,9 @@ class HostReduceCommunicator:
         return output
 
     def close(self) -> None:
+        if self.dma_handle is not None:
+            torch.ops._C.host_reduce_dma_v2_close(self.dma_handle)
+            self.dma_handle = None
         if self.handle is not None:
             if self.world_size == 4:
                 torch.ops._C.host_reduce4_close(self.handle)
