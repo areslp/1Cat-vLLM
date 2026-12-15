@@ -1410,7 +1410,7 @@ __global__ void __launch_bounds__(kWarps * 32, 6) exl3_gemv_grouped_n64_kernel(
 // but each warp handles ONLY 8 rows (16 accumulator floats vs 32 -> higher occupancy!),
 // giving 4x cooperative trellis decode + 2x N-strip activation reuse + single-pass
 // weight read for up to 32 tokens per expert at C8/C16/C16+ decode!
-template <int K, int CB, bool kFunnel = false>
+template <int K, int CB, bool kFunnel = false, bool kVec4 = false>
 __global__ void __launch_bounds__(128, 6) exl3_gemm_grouped_coop_m32n64_regreuse_kernel(
     const uint32_t* __restrict__ trellis, const int* __restrict__ gexp,
     const int* __restrict__ rows, const half* __restrict__ x,
@@ -1458,8 +1458,13 @@ __global__ void __launch_bounds__(128, 6) exl3_gemm_grouped_coop_m32n64_regreuse
 
   auto decode_into = [&](int buf_idx, int tk_base) {
     LaneWords<K, false> lw0, lw1;
-    lw0.load(strip_block(tr, n0, tk_base + warp, ktiles_total, kTW), win);
-    lw1.load(strip_block(tr, n0 + 32, tk_base + warp, ktiles_total, kTW), win);
+    if constexpr (K == 4 && kVec4) {
+      lw0.load_vector4(strip_block(tr, n0, tk_base + warp, ktiles_total, kTW));
+      lw1.load_vector4(strip_block(tr, n0 + 32, tk_base + warp, ktiles_total, kTW));
+    } else {
+      lw0.load(strip_block(tr, n0, tk_base + warp, ktiles_total, kTW), win);
+      lw1.load(strip_block(tr, n0 + 32, tk_base + warp, ktiles_total, kTW), win);
+    }
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
       constexpr int kStep = 8 * K;
@@ -2285,6 +2290,15 @@ inline int get_exl3_coop_n64_mode() {
   return g_exl3_coop_n64;
 }
 
+static int g_exl3_prefill_vec4 = -1;
+inline bool get_exl3_prefill_vec4() {
+  if (g_exl3_prefill_vec4 < 0) {
+    const char* e = std::getenv("VLLM_EXL3_PREFILL_OPT");
+    g_exl3_prefill_vec4 = (e && std::atoi(e) >= 1) ? 1 : 0;
+  }
+  return g_exl3_prefill_vec4 != 0;
+}
+
 template <bool kColMajor, int CB>
 void launch_gemv(int group_m, int K, dim3 grid, cudaStream_t stream,
                  const uint32_t* tr, const int* ids, const int* rows,
@@ -2342,6 +2356,13 @@ void launch_gemv(int group_m, int K, dim3 grid, cudaStream_t stream,
                 return value && std::atoi(value) == 1;                        \
               }();                                                            \
               if (funnel) {                                                   \
+                if (KK == 4 && get_exl3_prefill_vec4()) {                     \
+                  exl3_gemm_grouped_coop_m32n64_regreuse_kernel<KK, CB, true, true> \
+                      <<<dim3(n / 64, grid.y, 1), 128, 0, stream>>>(          \
+                          tr, ids, rows, x, y, k, n, ew, count, S,            \
+                          ktiles_total, tr2, x2, y2);                         \
+                  return;                                                     \
+                }                                                             \
                 exl3_gemm_grouped_coop_m32n64_regreuse_kernel<KK, CB, true>   \
                     <<<dim3(n / 64, grid.y, 1), 128, 0, stream>>>(            \
                         tr, ids, rows, x, y, k, n, ew, count, S,              \
@@ -3201,5 +3222,270 @@ void exl3_moe_mid_compact_async_out(torch::Tensor out, torch::Tensor yg,
       reinterpret_cast<const half*>(d_suh.data_ptr<at::Half>()),
       reinterpret_cast<half*>(out.data_ptr<at::Half>()), n,
       static_cast<float>(limit));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+
+namespace {
+__global__ void __launch_bounds__(256) exl3_group_slots_localize_kernel(
+    const int* __restrict__ raw_eid, const int* __restrict__ local_map,
+    int S, int num_global, int E, int G, int M,
+    int* __restrict__ local_eid_out, int* __restrict__ gexp,
+    int* __restrict__ rows) {
+  extern __shared__ int smem[];
+  int* s_map = smem;               // [num_global]
+  int* counts = smem + num_global; // [E]
+  int* gbase = counts + E;         // [E]
+  int* wpos = gbase + E;           // [E]
+  __shared__ int s_warp_g[8];
+  __shared__ int s_total_g;
+
+  const int tid = threadIdx.x;
+  for (int i = tid; i < num_global; i += blockDim.x) {
+    s_map[i] = __ldg(local_map + i);
+  }
+  for (int e = tid; e < E; e += blockDim.x) {
+    counts[e] = 0;
+    wpos[e] = 0;
+  }
+  __syncthreads();
+
+  for (int s = tid; s < S; s += blockDim.x) {
+    const int ge = __ldg(raw_eid + s);
+    const int le = (ge >= 0 && ge < num_global) ? s_map[ge] : -1;
+    local_eid_out[s] = le;
+    if (le >= 0 && le < E) {
+      atomicAdd(&counts[le], 1);
+    }
+  }
+  __syncthreads();
+
+  if (E <= 256) {
+    const int c = (tid < E) ? counts[tid] : 0;
+    const int ng = (c + M - 1) / M;
+    const int lane = tid & 31, warp = tid >> 5;
+    int vg = ng;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const int ng_p = __shfl_up_sync(0xffffffffu, vg, off);
+      if (lane >= off) vg += ng_p;
+    }
+    if (lane == 31) s_warp_g[warp] = vg;
+    __syncthreads();
+    if (warp == 0) {
+      int wg = (lane < 8) ? s_warp_g[lane] : 0;
+#pragma unroll
+      for (int off = 1; off < 8; off <<= 1) {
+        const int gp = __shfl_up_sync(0xffffffffu, wg, off);
+        if (lane >= off) wg += gp;
+      }
+      if (lane < 8) s_warp_g[lane] = wg;
+    }
+    __syncthreads();
+    const int pg = (warp > 0 ? s_warp_g[warp - 1] : 0) + vg - ng;
+    if (tid < E) gbase[tid] = pg;
+    if (tid == E - 1) s_total_g = pg + ng;
+  } else {
+    if (tid == 0) {
+      int ag = 0;
+      for (int e = 0; e < E; ++e) {
+        gbase[e] = ag;
+        ag += (counts[e] + M - 1) / M;
+      }
+      s_total_g = ag;
+    }
+  }
+  __syncthreads();
+
+  const int total_g = s_total_g;
+  for (int g = total_g + tid; g < G; g += blockDim.x) {
+    gexp[g] = -1;
+  }
+  for (int e = tid; e < E; e += blockDim.x) {
+    const int c = counts[e];
+    if (c == 0) continue;
+    const int ng = (c + M - 1) / M;
+    const int b = gbase[e];
+    for (int k = 0; k < ng; ++k) gexp[b + k] = e;
+    const int rem = c % M;
+    if (rem != 0) {
+      const int last_g = b + ng - 1;
+      for (int r = rem; r < M; ++r) rows[last_g * M + r] = -1;
+    }
+  }
+  __syncthreads();
+
+  for (int s = tid; s < S; s += blockDim.x) {
+    const int le = local_eid_out[s];
+    if (le >= 0 && le < E) {
+      const int pos = atomicAdd(&wpos[le], 1);
+      rows[(gbase[le] + pos / M) * M + (pos % M)] = s;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256) exl3_prefill_compact_group_localize_kernel(
+    const int* __restrict__ raw_ids, const int* __restrict__ local_map,
+    int S, int topk, int num_global, int E, int G, int M,
+    int* __restrict__ local_ids_out, int* __restrict__ active_toks,
+    int* __restrict__ active_eids, int* __restrict__ slot_to_compact,
+    int* __restrict__ d_counts, int* __restrict__ gexp,
+    int* __restrict__ rows) {
+  extern __shared__ int smem[];
+  int* s_map = smem;               // [num_global]
+  int* counts = smem + num_global; // [E]
+  int* cbase = counts + E;         // [E]
+  int* gbase = cbase + E;          // [E]
+  int* wpos = gbase + E;           // [E]
+  __shared__ int s_warp_c[8];
+  __shared__ int s_warp_g[8];
+  __shared__ int s_total_c;
+  __shared__ int s_total_g;
+
+  const int tid = threadIdx.x;
+  for (int i = tid; i < num_global; i += blockDim.x) {
+    s_map[i] = __ldg(local_map + i);
+  }
+  for (int e = tid; e < E; e += blockDim.x) {
+    counts[e] = 0;
+    wpos[e] = 0;
+  }
+  __syncthreads();
+
+  for (int s = tid; s < S; s += blockDim.x) {
+    const int ge = __ldg(raw_ids + s);
+    const int le = (ge >= 0 && ge < num_global) ? s_map[ge] : -1;
+    local_ids_out[s] = le;
+    if (le >= 0 && le < E) {
+      atomicAdd(&counts[le], 1);
+    } else {
+      slot_to_compact[s] = -1;
+    }
+  }
+  __syncthreads();
+
+  if (E <= 256) {
+    const int cnt = (tid < E) ? counts[tid] : 0;
+    const int ng = (tid < E) ? ((cnt + M - 1) / M) : 0;
+    const int lane = tid & 31, warp = tid >> 5;
+    int vc = cnt, vg = ng;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const int nc = __shfl_up_sync(0xffffffffu, vc, off);
+      const int ngv = __shfl_up_sync(0xffffffffu, vg, off);
+      if (lane >= off) { vc += nc; vg += ngv; }
+    }
+    if (lane == 31) { s_warp_c[warp] = vc; s_warp_g[warp] = vg; }
+    __syncthreads();
+    if (warp == 0) {
+      int wc = (lane < 8) ? s_warp_c[lane] : 0;
+      int wg = (lane < 8) ? s_warp_g[lane] : 0;
+#pragma unroll
+      for (int off = 1; off < 8; off <<= 1) {
+        const int nc = __shfl_up_sync(0xffffffffu, wc, off);
+        const int ngv = __shfl_up_sync(0xffffffffu, wg, off);
+        if (lane >= off) { wc += nc; wg += ngv; }
+      }
+      if (lane < 8) { s_warp_c[lane] = wc; s_warp_g[lane] = wg; }
+    }
+    __syncthreads();
+    const int pc = (warp > 0 ? s_warp_c[warp - 1] : 0) + vc - cnt;
+    const int pg = (warp > 0 ? s_warp_g[warp - 1] : 0) + vg - ng;
+    if (tid < E) { cbase[tid] = pc; gbase[tid] = pg; }
+    if (tid == E - 1) { s_total_c = pc + cnt; s_total_g = pg + ng; }
+  } else {
+    if (tid == 0) {
+      int ac = 0, ag = 0;
+      for (int e = 0; e < E; ++e) {
+        cbase[e] = ac;
+        gbase[e] = ag;
+        ac += counts[e];
+        ag += (counts[e] + M - 1) / M;
+      }
+      s_total_c = ac;
+      s_total_g = ag;
+    }
+  }
+  __syncthreads();
+
+  const int total_c = s_total_c;
+  const int total_g = s_total_g;
+  if (tid == 0) {
+    d_counts[0] = total_c;
+    d_counts[1] = total_g;
+  }
+
+  for (int g = total_g + tid; g < G; g += blockDim.x) gexp[g] = -1;
+  for (int e = tid; e < E; e += blockDim.x) {
+    const int c = counts[e];
+    if (c == 0) continue;
+    const int ng = (c + M - 1) / M;
+    const int b = gbase[e];
+    for (int k = 0; k < ng; ++k) gexp[b + k] = e;
+    const int rem = c % M;
+    if (rem != 0) {
+      const int last_g = b + ng - 1;
+      for (int r = rem; r < M; ++r) rows[last_g * M + r] = -1;
+    }
+  }
+  __syncthreads();
+
+  for (int s = tid; s < S; s += blockDim.x) {
+    const int le = local_ids_out[s];
+    if (le >= 0 && le < E) {
+      const int pos = atomicAdd(&wpos[le], 1);
+      const int c = cbase[le] + pos;
+      active_toks[c] = s / topk;
+      active_eids[c] = le;
+      slot_to_compact[s] = c;
+      rows[(gbase[le] + pos / M) * M + (pos % M)] = c;
+    }
+  }
+}
+}  // namespace
+
+void exl3_moe_group_localize_out(torch::Tensor gexp, torch::Tensor rows,
+                                 torch::Tensor local_ids,
+                                 torch::Tensor raw_topk_ids,
+                                 torch::Tensor local_map, int64_t num_experts) {
+  const int S = static_cast<int>(raw_topk_ids.numel());
+  const int num_global = static_cast<int>(local_map.numel());
+  const int E = static_cast<int>(num_experts);
+  const int G = static_cast<int>(gexp.size(0));
+  const int M = static_cast<int>(rows.size(1));
+  TORCH_CHECK(E > 0 && E <= 1024 && num_global > 0 && num_global <= 2048);
+  if (G == 0 || S == 0) return;
+  const at::cuda::OptionalCUDAGuard guard(raw_topk_ids.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  size_t smem_bytes = static_cast<size_t>(num_global + 3 * E) * sizeof(int);
+  exl3_group_slots_localize_kernel<<<1, 256, smem_bytes, stream>>>(
+      raw_topk_ids.data_ptr<int>(), local_map.data_ptr<int>(), S, num_global, E,
+      G, M, local_ids.data_ptr<int>(), gexp.data_ptr<int>(), rows.data_ptr<int>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void exl3_moe_prefill_compact_localize_out(
+    torch::Tensor local_ids, torch::Tensor active_toks,
+    torch::Tensor active_eids, torch::Tensor slot_to_compact,
+    torch::Tensor d_counts, torch::Tensor gexp, torch::Tensor rows,
+    torch::Tensor raw_topk_ids, torch::Tensor local_map, int64_t num_experts) {
+  const int T = static_cast<int>(raw_topk_ids.size(0));
+  const int topk = static_cast<int>(raw_topk_ids.size(1));
+  const int S = T * topk;
+  const int num_global = static_cast<int>(local_map.numel());
+  const int E = static_cast<int>(num_experts);
+  const int G = static_cast<int>(gexp.size(0));
+  const int M = static_cast<int>(rows.size(1));
+  TORCH_CHECK(E > 0 && E <= 1024 && num_global > 0 && num_global <= 2048);
+  if (S == 0 || G == 0) return;
+  const at::cuda::OptionalCUDAGuard guard(raw_topk_ids.device());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  size_t smem_bytes = static_cast<size_t>(num_global + 4 * E) * sizeof(int);
+  exl3_prefill_compact_group_localize_kernel<<<1, 256, smem_bytes, stream>>>(
+      raw_topk_ids.data_ptr<int>(), local_map.data_ptr<int>(), S, topk,
+      num_global, E, G, M, local_ids.data_ptr<int>(),
+      active_toks.data_ptr<int>(), active_eids.data_ptr<int>(),
+      slot_to_compact.data_ptr<int>(), d_counts.data_ptr<int>(),
+      gexp.data_ptr<int>(), rows.data_ptr<int>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

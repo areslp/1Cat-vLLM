@@ -60,6 +60,16 @@ void exl3_moe_mid_compact_async_out(torch::Tensor out, torch::Tensor yg,
                                     torch::Tensor g_svh, torch::Tensor u_svh,
                                     torch::Tensor d_suh, double limit);
 
+void exl3_moe_group_localize_out(torch::Tensor gexp, torch::Tensor rows,
+                                 torch::Tensor local_ids,
+                                 torch::Tensor raw_topk_ids,
+                                 torch::Tensor local_map, int64_t num_experts);
+void exl3_moe_prefill_compact_localize_out(
+    torch::Tensor local_ids, torch::Tensor active_toks,
+    torch::Tensor active_eids, torch::Tensor slot_to_compact,
+    torch::Tensor d_counts, torch::Tensor gexp, torch::Tensor rows,
+    torch::Tensor raw_topk_ids, torch::Tensor local_map, int64_t num_experts);
+
 TORCH_LIBRARY_FRAGMENT(_C, ops) {
 #ifndef VLLM_PP1444_EXL3_OVERLAY_ONLY
   ops.def(
@@ -121,4 +131,17 @@ TORCH_LIBRARY_FRAGMENT(_C, ops) {
       "Tensor active_eids, Tensor d_s_act, Tensor g_svh, Tensor u_svh, "
       "Tensor d_suh, float limit=0.0) -> ()");
   ops.impl("exl3_moe_mid_compact_async_out", torch::kCUDA, &exl3_moe_mid_compact_async_out);
+  ops.def(
+      "exl3_moe_group_localize_out(Tensor(a!) gexp, Tensor(b!) rows, "
+      "Tensor(c!) local_ids, Tensor raw_topk_ids, Tensor local_map, "
+      "int num_experts) -> ()");
+  ops.impl("exl3_moe_group_localize_out", torch::kCUDA, &exl3_moe_group_localize_out);
+  ops.def(
+      "exl3_moe_prefill_compact_localize_out(Tensor(a!) local_ids, "
+      "Tensor(b!) active_toks, Tensor(c!) active_eids, "
+      "Tensor(d!) slot_to_compact, Tensor(e!) d_counts, Tensor(f!) gexp, "
+      "Tensor(g!) rows, Tensor raw_topk_ids, Tensor local_map, "
+      "int num_experts) -> ()");
+  ops.impl("exl3_moe_prefill_compact_localize_out", torch::kCUDA,
+           &exl3_moe_prefill_compact_localize_out);
 }

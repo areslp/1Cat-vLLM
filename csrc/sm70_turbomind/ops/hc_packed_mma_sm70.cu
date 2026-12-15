@@ -1089,6 +1089,82 @@ __global__ __launch_bounds__(32, 8) void pp1444_hc_down_mma_pipe_fused_kernel(
   }
 }
 
+static int g_hc_m8_unfused = -1;
+static inline bool use_hc_m8_unfused() {
+  if (g_hc_m8_unfused < 0) {
+    const char* e = std::getenv("VLLM_PP1444_HC_M8_UNFUSED");
+    g_hc_m8_unfused = (e && std::atoi(e) != 0) ? 1 : 0;
+  }
+  return g_hc_m8_unfused != 0;
+}
+
+// Software-pipelined __ldcs 1-warp unfused Down MMA for M<=8 (avoids __threadfence + atomicAdd
+// serial 11-warp reduction tail on 11/80 SMs while preserving __ldcs weight pipelining).
+template <int kM8>
+__global__ __launch_bounds__(32, 12) void pp1444_hc_down_mma_pipe_unfused_kernel(
+    const half* __restrict__ x, const half* __restrict__ packed,
+    float* __restrict__ partials, int rows) {
+  const int lane = threadIdx.x;
+  const int tile = blockIdx.x;
+  const int group_base = blockIdx.y * kM8;
+  const int split = blockIdx.z;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int quad = (lane >> 2) & 3;
+  const int col = quad * 8 + r;
+  const half* w = packed + static_cast<size_t>(tile) * 10240 * 32;
+
+  float accum[kM8][8];
+#pragma unroll
+  for (int p = 0; p < kM8; ++p)
+#pragma unroll
+    for (int i = 0; i < 8; ++i) accum[p][i] = 0.0f;
+
+  const int kg0 = split * 32;
+  uint4 lo = __ldcs(reinterpret_cast<const uint4*>(w + (kg0 * 64 + col) * 8));
+  uint4 hi = __ldcs(reinterpret_cast<const uint4*>(w + (kg0 * 64 + 32 + col) * 8));
+
+#pragma unroll 4
+  for (int g = 0; g < 32; ++g) {
+    const int kg = kg0 + g;
+    uint4 lo_n = lo, hi_n = hi;
+    if (g + 1 < 32) {
+      lo_n = __ldcs(reinterpret_cast<const uint4*>(w + ((kg + 1) * 64 + col) * 8));
+      hi_n = __ldcs(reinterpret_cast<const uint4*>(w + ((kg + 1) * 64 + 32 + col) * 8));
+    }
+#pragma unroll
+    for (int p = 0; p < kM8; ++p) {
+      const int row = (group_base + p) * 8 + r;
+      uint4 a = make_uint4(0, 0, 0, 0), b = a;
+      if (row < rows) {
+        const half* input = x + static_cast<size_t>(row) * 10240 + kg * 16;
+        a = __ldg(reinterpret_cast<const uint4*>(input));
+        b = __ldg(reinterpret_cast<const uint4*>(input + 8));
+      }
+      mma884(accum[p], a.x, a.y, lo.x, lo.y);
+      mma884(accum[p], a.z, a.w, lo.z, lo.w);
+      mma884(accum[p], b.x, b.y, hi.x, hi.y);
+      mma884(accum[p], b.z, b.w, hi.z, hi.w);
+    }
+    lo = lo_n;
+    hi = hi_n;
+  }
+
+#pragma unroll
+  for (int p = 0; p < kM8; ++p) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int row =
+          (group_base + p) * 8 + ((i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1));
+      const int n = tile * 32 + quad * 8 +
+                    ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+      if (row < rows) {
+        partials[(static_cast<size_t>(split) * rows + row) * 352 + n] =
+            accum[p][i];
+      }
+    }
+  }
+}
+
 // Software-pipelined __ldcs 1-warp Up MMA for M<=8 (bit-exact vs pp1444_hc_up_mma_kernel).
 template <int kM8>
 __global__ __launch_bounds__(32, 8) void pp1444_hc_up_mma_pipe_kernel(
@@ -1194,9 +1270,13 @@ void pp1444_hc_replicated_mma_out(torch::Tensor input, torch::Tensor packed_down
   half* ip = reinterpret_cast<half*>(injection.data_ptr());
 
   const bool fused_down = use_hc_down_fused();
-  int* cnt_ptr = (fused_down || m <= 8) ? get_hc_down_counters(input.get_device(), 256) : nullptr;
+  const bool m8_unfused = use_hc_m8_unfused();
+  int* cnt_ptr = (fused_down || (m <= 8 && !m8_unfused)) ? get_hc_down_counters(input.get_device(), 256) : nullptr;
   if (m <= 8) {
-    if (cnt_ptr) {
+    if (m8_unfused) {
+      pp1444_hc_down_mma_pipe_unfused_kernel<1><<<dim3(11, 1, 20), 32, 0, stream>>>(xp, dp, pp, m);
+      pp1444_hc_down_reduce_kernel<<<(m * 324 + 127) / 128, 128, 0, stream>>>(pp, lp, ip, m);
+    } else if (cnt_ptr) {
       pp1444_hc_down_mma_pipe_fused_kernel<1><<<dim3(11, 1, 20), 32, 0, stream>>>(xp, dp, pp, cnt_ptr, lp, ip, m);
     } else {
       pp1444_hc_down_mma_kernel<1><<<dim3(11, 1, 20), 32, 0, stream>>>(xp, dp, pp, m);

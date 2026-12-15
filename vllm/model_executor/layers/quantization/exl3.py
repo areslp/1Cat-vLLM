@@ -452,6 +452,7 @@ def _get_exl3_decode_ws(
             "hd": torch.empty((max_s, inter), dtype=torch.float16, device=device),
             "gexp": torch.empty((max_g,), dtype=torch.int32, device=device),
             "rows": torch.empty((max_g, 32), dtype=torch.int32, device=device),
+            "local_ids": torch.empty((max_s,), dtype=torch.int32, device=device),
         }
         _DECODE_WS_CACHE[key] = ws
     return ws
@@ -522,6 +523,28 @@ def exl3_strip_major_(trellis: torch.Tensor) -> torch.Tensor:
     return trellis
 
 
+FUSED_LOCALIZE_MODE = int(os.environ.get("VLLM_EXL3_FUSED_LOCALIZE", "0") or "0")
+PREFILL_OPT_MODE = int(os.environ.get("VLLM_EXL3_PREFILL_OPT", "0") or "0")
+_PREFILL_ROUTE_WS: dict[tuple[torch.device, int], dict[str, torch.Tensor]] = {}
+
+
+def _get_prefill_route_ws(device: torch.device, max_s: int, max_g: int) -> dict[str, torch.Tensor]:
+    key = (device, max_s)
+    ws = _PREFILL_ROUTE_WS.get(key)
+    if ws is None or ws["gexp"].shape[0] < max_g:
+        ws = {
+            "local_ids": torch.empty((max_s,), dtype=torch.int32, device=device),
+            "active_toks": torch.empty((max_s,), dtype=torch.int32, device=device),
+            "active_eids": torch.empty((max_s,), dtype=torch.int32, device=device),
+            "slot_to_compact": torch.empty((max_s,), dtype=torch.int32, device=device),
+            "d_counts": torch.empty((2,), dtype=torch.int32, device=device),
+            "gexp": torch.empty((max_g,), dtype=torch.int32, device=device),
+            "rows": torch.empty((max_g * 128,), dtype=torch.int32, device=device),
+        }
+        _PREFILL_ROUTE_WS[key] = ws
+    return ws
+
+
 def exl3_moe_forward(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
@@ -534,6 +557,7 @@ def exl3_moe_forward(
     w2_svh: torch.Tensor,
     colmajor: bool,
     codebook: int,
+    local_expert_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Routed experts: x [T, H] fp16, topk_ids [T, topk] int32, topk_weights
     [T, topk] fp32 -> this rank's partial output [T, H] fp32. Weights are laid
@@ -572,21 +596,44 @@ def exl3_moe_forward(
         bb = ws["buf_b"]
         xg = ba[: S * H * 2].view(torch.float16).view(S, H)
         xu = ba[S * H * 2 : 2 * S * H * 2].view(torch.float16).view(S, H)
-        ops.exl3_moe_pre_out(xg, xu, x, topk_ids, w13_suh[0], w13_suh[1])
-        if T >= DECODE_GROUP_M32_MIN_TOKENS and not colmajor and ksplit_w13 == 1 and ksplit_w2 == 1 and int(w2_trellis.shape[-1] // 16) == 5:
-            g32_max = S // 32 + min(E, S)
-            rows32 = ws["rows"].view(-1)[: g32_max * 32].view(g32_max, 32)
-            gexp, rows = exl3_group_slots(
-                topk_ids, E, 32, gexp_buf=ws["gexp"][:g32_max], rows_buf=rows32
+        use_fused_loc = (
+            FUSED_LOCALIZE_MODE >= 1
+            and local_expert_ids is not None
+            and T >= GROUP_MIN_TOKENS
+            and T < DECODE_GROUP_M16_MIN_TOKENS
+            and T < DECODE_GROUP_M32_MIN_TOKENS
+            and E <= 1024
+            and hasattr(torch.ops._C, "exl3_moe_group_localize_out")
+        )
+        if use_fused_loc:
+            k_act_max = min(E, S)
+            G8 = k_act_max + (S - k_act_max) // 8
+            gexp = ws["gexp"][:G8]
+            rows = ws["rows"].view(-1)[: G8 * 8].view(G8, 8)
+            loc_ids = ws["local_ids"][:S].view(T, topk)
+            torch.ops._C.exl3_moe_group_localize_out(
+                gexp, rows, loc_ids, topk_ids, local_expert_ids, E
             )
-        elif T >= DECODE_GROUP_M16_MIN_TOKENS:
-            gexp, rows = exl3_group_slots(topk_ids, E, 16)
-        elif T >= GROUP_MIN_TOKENS:
-            gexp, rows = exl3_group_slots(
-                topk_ids, E, 8, gexp_buf=ws["gexp"], rows_buf=ws["rows"].view(-1)[: ws["gexp"].shape[0] * 8].view(ws["gexp"].shape[0], 8)
-            )
+            topk_ids = loc_ids
+            ops.exl3_moe_pre_out(xg, xu, x, topk_ids, w13_suh[0], w13_suh[1])
         else:
-            gexp, rows = topk_ids.reshape(-1), None
+            if local_expert_ids is not None:
+                topk_ids = local_expert_ids[topk_ids.long()]
+            ops.exl3_moe_pre_out(xg, xu, x, topk_ids, w13_suh[0], w13_suh[1])
+            if T >= DECODE_GROUP_M32_MIN_TOKENS and not colmajor and ksplit_w13 == 1 and ksplit_w2 == 1 and int(w2_trellis.shape[-1] // 16) == 5:
+                g32_max = S // 32 + min(E, S)
+                rows32 = ws["rows"].view(-1)[: g32_max * 32].view(g32_max, 32)
+                gexp, rows = exl3_group_slots(
+                    topk_ids, E, 32, gexp_buf=ws["gexp"][:g32_max], rows_buf=rows32
+                )
+            elif T >= DECODE_GROUP_M16_MIN_TOKENS:
+                gexp, rows = exl3_group_slots(topk_ids, E, 16)
+            elif T >= GROUP_MIN_TOKENS:
+                gexp, rows = exl3_group_slots(
+                    topk_ids, E, 8, gexp_buf=ws["gexp"], rows_buf=ws["rows"].view(-1)[: ws["gexp"].shape[0] * 8].view(ws["gexp"].shape[0], 8)
+                )
+            else:
+                gexp, rows = topk_ids.reshape(-1), None
         y13_rows = S * ksplit_w13
         yg = bb[: y13_rows * inter * 4].view(torch.float32).view(y13_rows, inter)
         yu = (
@@ -624,6 +671,74 @@ def exl3_moe_forward(
         group_m = 8
     else:
         group_m = 0
+
+    if (
+        PREFILL_OPT_MODE >= 2
+        and COMPACT_PREFILL
+        and local_expert_ids is not None
+        and group_m > 0
+        and S <= 65535
+        and E <= 1024
+        and x.is_cuda
+        and not torch.cuda.is_current_stream_capturing()
+        and hasattr(torch.ops._C, "exl3_moe_prefill_compact_localize_out")
+        and hasattr(torch.ops._C, "exl3_moe_pre_compact_out")
+        and hasattr(torch.ops._C, "exl3_moe_post_compact_out")
+    ):
+        max_s_ws = max(S, MAX_WORKSPACE_CHUNK_TOKENS * topk)
+        k_act_max = min(E, max_s_ws)
+        max_g_ws = k_act_max + (max_s_ws - k_act_max) // max(group_m, 8) + 8
+        pws = _get_prefill_route_ws(x.device, max_s_ws, max_g_ws)
+        k_cur = min(E, S)
+        G_bound = k_cur + (S - k_cur) // group_m
+        loc_ids = pws["local_ids"][:S].view(T, topk)
+        act_toks_buf = pws["active_toks"][:S]
+        act_eids_buf = pws["active_eids"][:S]
+        s2c = pws["slot_to_compact"][:S]
+        d_cnt = pws["d_counts"]
+        gexp_buf = pws["gexp"][:G_bound]
+        rows_buf = pws["rows"][: G_bound * group_m].view(G_bound, group_m)
+        torch.ops._C.exl3_moe_prefill_compact_localize_out(
+            loc_ids, act_toks_buf, act_eids_buf, s2c, d_cnt, gexp_buf, rows_buf,
+            topk_ids, local_expert_ids, E
+        )
+        s_act_val, total_g_val = d_cnt.tolist()
+        S_act = int(s_act_val)
+        total_g = int(total_g_val)
+        if S_act == 0 or total_g == 0:
+            return torch.zeros(T, H, **f32)
+        active_toks = act_toks_buf[:S_act]
+        active_eids = act_eids_buf[:S_act]
+        gexp = gexp_buf[:total_g]
+        rows = rows_buf[:total_g]
+        xg, xu = torch.empty(S_act, H, **f16), torch.empty(S_act, H, **f16)
+        torch.ops._C.exl3_moe_pre_compact_out(
+            xg, xu, x, active_toks, active_eids, w13_suh[0], w13_suh[1]
+        )
+        yg, yu = torch.empty(S_act, inter, **f32), torch.empty(S_act, inter, **f32)
+        ops.exl3_moe_gemv_out(
+            yg, yu, xg, xu, w13_trellis[0], w13_trellis[1], gexp, rows, colmajor, codebook
+        )
+        del xg, xu
+        hd = torch.empty(S_act, inter, **f16)
+        ops.exl3_moe_mid_out(
+            hd, yg, yu, active_eids.view(S_act, 1), w13_svh[0], w13_svh[1], w2_suh
+        )
+        del yg, yu
+        yd = torch.empty(S_act, H, **f32)
+        ops.exl3_moe_gemv_out(
+            yd, None, hd, None, w2_trellis, None, gexp, rows, colmajor, codebook
+        )
+        del hd
+        out = torch.empty(T, H, **f32)
+        torch.ops._C.exl3_moe_post_compact_out(
+            out, yd, s2c, loc_ids, topk_weights, w2_svh
+        )
+        del yd
+        return out
+
+    if local_expert_ids is not None:
+        topk_ids = local_expert_ids[topk_ids.long()]
 
     if (
         ZEROSYNC_COMPACT
@@ -928,7 +1043,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         # owns the expert (the kernels skip those slots).
         self._local_expert_ids = getattr(layer, "expert_map", None)
         if self._local_expert_ids is not None:
-            self._local_expert_ids = self._local_expert_ids.to(torch.int32)
+            self._local_expert_ids = self._local_expert_ids.to(torch.int32).contiguous()
         exl3_strip_major_(layer.w13_trellis.data)
         exl3_strip_major_(layer.w2_trellis.data)
         logger.info_once(
@@ -949,7 +1064,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
     ) -> FusedMoEQuantConfig | None:
         return None
 
-    def _forward(self, layer, x, topk_ids, topk_weights) -> torch.Tensor:
+    def _forward(self, layer, x, topk_ids, topk_weights, local_expert_ids=None) -> torch.Tensor:
         return exl3_moe_forward(
             x,
             topk_ids,
@@ -962,6 +1077,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             layer.w2_svh,
             self.colmajor,
             self.codebook_id,
+            local_expert_ids=local_expert_ids,
         )
 
     def apply(
@@ -979,26 +1095,31 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         num_tokens = x.shape[0]
         if num_tokens == 0:
             return x.new_empty((0, x.shape[1]))
-        x = x.contiguous()
-        ids = topk_ids.to(torch.int32).contiguous()
-        w = topk_weights.to(torch.float32).contiguous()
-        if self._local_expert_ids is not None:
-            # Expert parallelism: the router hands out global ids. Slots this
-            # rank does not own become -1; the kernels skip them and the
-            # runner all-reduces the per-rank partial sums.
+        if not x.is_contiguous():
+            x = x.contiguous()
+        ids = topk_ids if (topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()) else topk_ids.to(torch.int32).contiguous()
+        w = topk_weights if (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous()) else topk_weights.to(torch.float32).contiguous()
+        defer_localize = (
+            self._local_expert_ids is not None
+            and num_tokens >= GROUP_MIN_TOKENS
+            and (
+                (FUSED_LOCALIZE_MODE >= 1 and num_tokens <= _DECODE_WS_MAX_TOKENS)
+                or (PREFILL_OPT_MODE >= 2 and COMPACT_PREFILL and num_tokens > _DECODE_WS_MAX_TOKENS)
+            )
+        )
+        if self._local_expert_ids is not None and not defer_localize:
             ids = self._local_expert_ids[ids.long()]
-        # Each ungrouped launch covers 2 * tokens * topk grid rows; grouped compact
-        # prefill uses grid_y = 2 * G << 65535 and splits if S_act > 65535.
         if COMPACT_PREFILL and num_tokens >= GROUP_MIN_TOKENS:
             chunk = MAX_WORKSPACE_CHUNK_TOKENS
         else:
             chunk = min(self.MAX_GRID_Y // (2 * ids.shape[1]), MAX_WORKSPACE_CHUNK_TOKENS)
+        loc_arg = self._local_expert_ids if defer_localize else None
         if num_tokens <= chunk:
-            return self._forward(layer, x, ids, w).to(x.dtype)
+            return self._forward(layer, x, ids, w, local_expert_ids=loc_arg).to(x.dtype)
         out = torch.empty_like(x)
         for s in range(0, num_tokens, chunk):
             e = min(s + chunk, num_tokens)
-            out[s:e] = self._forward(layer, x[s:e], ids[s:e], w[s:e]).to(x.dtype)
+            out[s:e] = self._forward(layer, x[s:e], ids[s:e], w[s:e], local_expert_ids=loc_arg).to(x.dtype)
         return out
 
     def apply_monolithic(self, layer, x, router_logits, input_ids=None) -> torch.Tensor:
