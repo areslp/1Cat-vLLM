@@ -100,14 +100,23 @@ __device__ __forceinline__ half2 decode2(uint32_t s0, uint32_t s1) {
 }
 
 // N consecutive positions from the window starting at bit o of (wa, wb).
-template <int K, int N, int CB>
+template <int K, int N, int CB, bool kFunnel = false>
 __device__ __forceinline__ void decode_run(uint32_t wa, uint32_t wb, int o,
                                            uint32_t (&b)[N / 2]) {
-  uint64_t v = (static_cast<uint64_t>(wa) << 32) | wb;
   uint32_t st[N];
+  if constexpr (kFunnel) {
+    static_assert((K == 4 || K == 5) && N == 4);
+    const uint32_t window = __funnelshift_l(wb, wa, o);
 #pragma unroll
-  for (int i = 0; i < N; ++i) {
-    st[i] = static_cast<uint32_t>(v >> (48 - o - i * K)) & 0xffffu;
+    for (int idx = 0; idx < N; ++idx) {
+      st[idx] = (window >> (16 - idx * K)) & 0xffffu;
+    }
+  } else {
+    uint64_t bits = (static_cast<uint64_t>(wa) << 32) | wb;
+#pragma unroll
+    for (int idx = 0; idx < N; ++idx) {
+      st[idx] = static_cast<uint32_t>(bits >> (48 - o - idx * K)) & 0xffffu;
+    }
   }
 #pragma unroll
   for (int j = 0; j < N / 2; ++j) {
@@ -145,6 +154,43 @@ struct LaneWords {
   static constexpr int kTW = 8 * K;
   static constexpr int kCount = kColMajor ? 4 : ((24 * K) >> 5) + 3;
   uint32_t w[kCount];
+  __device__ __forceinline__ void load_vector5(const uint32_t* blk) {
+    static_assert(K == 5 && !kColMajor && kCount == 6);
+    const int lane = threadIdx.x & 31;
+    const int index = (lane & 3) + ((lane & 16) >> 2);
+    const int previous = (index + 7) & 7;
+    const int source = (lane & 12) | (previous & 3) | ((previous & 4) << 2);
+    const auto* words = reinterpret_cast<const uint2*>(blk) +
+                        (lane & 8 ? 20 : 0) + ((index * 5) >> 1);
+    const uint2 first = __ldg(words);
+    const uint2 middle = __ldg(words + 1);
+    const uint2 last = __ldg(words + 2);
+    const uint32_t tail = __shfl_sync(0xffffffffu, last.y, source);
+    const bool rewind = (lane & 5) == 0;
+    const bool advance = (lane & 5) == 5;
+    w[0] = rewind ? tail : advance ? first.y : first.x;
+    w[1] = rewind ? first.x : advance ? middle.x : first.y;
+    w[2] = rewind ? first.y : advance ? middle.y : middle.x;
+    w[3] = rewind ? middle.x : advance ? last.x : middle.y;
+    w[4] = rewind ? middle.y : advance ? last.y : last.x;
+    w[5] = rewind ? last.x : last.y;
+  }
+  __device__ __forceinline__ void load_vector4(const uint32_t* blk) {
+    static_assert(K == 4 && !kColMajor && kCount == 6);
+    const int lane = threadIdx.x & 31;
+    const int index = (lane & 3) + ((lane & 16) >> 2);
+    const int previous = (index + 7) & 7;
+    const int source = (lane & 12) | (previous & 3) | ((previous & 4) << 2);
+    const uint4 packed = __ldg(reinterpret_cast<const uint4*>(blk) + (lane & 8) + index);
+    const uint32_t tail = __shfl_sync(0xffffffffu, packed.w, source);
+    const bool upper = (lane & 4) != 0;
+    w[0] = upper ? packed.x : tail;
+    w[1] = upper ? packed.y : packed.x;
+    w[2] = upper ? packed.z : packed.y;
+    w[3] = upper ? packed.w : packed.z;
+    w[4] = upper ? 0 : packed.w;
+    w[5] = 0;
+  }
   __device__ __forceinline__ void load(const uint32_t* __restrict__ blk,
                                        const Window<K, kColMajor>& win) {
     if constexpr (kColMajor) {
@@ -178,7 +224,7 @@ __device__ __forceinline__ const uint32_t* strip_block(
 
 // One 16-row k-tile of this lane's column. xr points at the tile's 16
 // activations (row 0 of the m8n8k4 A operand; other rows pass on = false).
-template <int K, bool kColMajor, int CB>
+template <int K, bool kColMajor, int CB, bool kFunnel = false>
 __device__ __forceinline__ void tile_mma(float (&d)[8],
                                          const LaneWords<K, kColMajor>& lw,
                                          const Window<K, kColMajor>& win,
@@ -214,8 +260,8 @@ __device__ __forceinline__ void tile_mma(float (&d)[8],
       const int ou = o0 + ol;
       const bool carry = ou >= 32;
       uint32_t b[2];
-      decode_run<K, 4, CB>(carry ? w[ml + 1] : w[ml],
-                           carry ? w[ml + 2] : w[ml + 1], ou & 31, b);
+      decode_run<K, 4, CB, kFunnel>(carry ? w[ml + 1] : w[ml],
+                                    carry ? w[ml + 2] : w[ml + 1], ou & 31, b);
       uint32_t a[2] = {xw[u], xw[u + 4]};
       mma884(d, a, b);
     }
@@ -350,7 +396,8 @@ __global__ void __launch_bounds__(kWarps * 32)
 // expert; its tiles are decoded once and multiplied against all 8 rows.
 // rows[g * 8 + m] = slot or -1. Launches are sized for the worst case; groups
 // with rows[g * 8] < 0 exit immediately.
-template <int K, bool kColMajor, int CB>
+template <int K, bool kColMajor, int CB, bool kFullPairs = false,
+          bool kVector5 = false, bool kPackedReduce = false>
 __global__ void __launch_bounds__(kWarps * 32) exl3_gemv_grouped_kernel(
     const uint32_t* __restrict__ trellis, const int* __restrict__ gexp,
     const int* __restrict__ rows, const half* __restrict__ x,
@@ -385,20 +432,53 @@ __global__ void __launch_bounds__(kWarps * 32) exl3_gemv_grouped_kernel(
     LaneWords<K, kColMajor> lw[kPrefetch];
 #pragma unroll
     for (int p = 0; p < kPrefetch; ++p) {
-      if (it0 + p < ktiles_per_warp) {
-        lw[p].load(strip_block(tr, n0, tk0 + it0 + p, ktiles_total, kTW), win);
+      if (kFullPairs || it0 + p < ktiles_per_warp) {
+        const auto* block = strip_block(tr, n0, tk0 + it0 + p, ktiles_total, kTW);
+        if constexpr (K == 4 && kFullPairs) {
+          lw[p].load_vector4(block);
+        } else if constexpr (kVector5) {
+          lw[p].load_vector5(block);
+        } else {
+          lw[p].load(block, win);
+        }
       } else {
         lw[p].zero();
       }
     }
 #pragma unroll
     for (int p = 0; p < kPrefetch; ++p) {
-      if (it0 + p >= ktiles_per_warp) break;
+      if (!kFullPairs && it0 + p >= ktiles_per_warp) break;
       int tk = tk0 + it0 + p;
-      tile_mma<K, kColMajor, CB>(d, lw[p], win, xr + tk * 16, slot >= 0);
+      tile_mma<K, kColMajor, CB, kFullPairs>(d, lw[p], win, xr + tk * 16,
+                                             slot >= 0);
     }
   }
 
+  if constexpr (kPackedReduce) {
+    __shared__ float2 pairs[kWarps][8][16];
+#pragma unroll
+    for (int pair = 0; pair < 4; ++pair) {
+      const int target = (lane & 1) + (pair & 1) * 2 + (lane >= 16 ? 4 : 0);
+      const int column = (4 * q + (pair & 2) + ((lane & 2) >> 1)) ^ ((lane & 1) << 1);
+      pairs[warp][target][column] = make_float2(d[2 * pair], d[2 * pair + 1]);
+    }
+    __syncthreads();
+    const int target = threadIdx.x >> 4;
+    const int column = threadIdx.x & 15;
+    const int output = gr[target];
+    if (output >= 0) {
+      float2 sum = make_float2(0.f, 0.f);
+#pragma unroll
+      for (int part = 0; part < kWarps; ++part) {
+        const float2 value = pairs[part][target][column ^ ((target & 1) << 1)];
+        sum.x += value.x;
+        sum.y += value.y;
+      }
+      const int64_t offset = static_cast<int64_t>(blockIdx.z) * S + output;
+      reinterpret_cast<float2*>(y + offset * n + n0)[column] = sum;
+    }
+    return;
+  }
   __shared__ float red[kWarps][8][32];
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
@@ -1330,7 +1410,7 @@ __global__ void __launch_bounds__(kWarps * 32, 6) exl3_gemv_grouped_n64_kernel(
 // but each warp handles ONLY 8 rows (16 accumulator floats vs 32 -> higher occupancy!),
 // giving 4x cooperative trellis decode + 2x N-strip activation reuse + single-pass
 // weight read for up to 32 tokens per expert at C8/C16/C16+ decode!
-template <int K, int CB>
+template <int K, int CB, bool kFunnel = false>
 __global__ void __launch_bounds__(128, 6) exl3_gemm_grouped_coop_m32n64_regreuse_kernel(
     const uint32_t* __restrict__ trellis, const int* __restrict__ gexp,
     const int* __restrict__ rows, const half* __restrict__ x,
@@ -1387,10 +1467,10 @@ __global__ void __launch_bounds__(128, 6) exl3_gemm_grouped_coop_m32n64_regreuse
       const int ou = o0 + ol;
       const bool carry = ou >= 32;
       uint32_t bv0[2], bv1[2];
-      decode_run<K, 4, CB>(carry ? lw0.w[ml + 1] : lw0.w[ml],
-                           carry ? lw0.w[ml + 2] : lw0.w[ml + 1], ou & 31, bv0);
-      decode_run<K, 4, CB>(carry ? lw1.w[ml + 1] : lw1.w[ml],
-                           carry ? lw1.w[ml + 2] : lw1.w[ml + 1], ou & 31, bv1);
+      decode_run<K, 4, CB, kFunnel>(carry ? lw0.w[ml + 1] : lw0.w[ml],
+                                    carry ? lw0.w[ml + 2] : lw0.w[ml + 1], ou & 31, bv0);
+      decode_run<K, 4, CB, kFunnel>(carry ? lw1.w[ml + 1] : lw1.w[ml],
+                                    carry ? lw1.w[ml + 2] : lw1.w[ml + 1], ou & 31, bv1);
       smem.b[buf_idx][warp][0][u][lane] = make_uint2(bv0[0], bv0[1]);
       smem.b[buf_idx][warp][1][u][lane] = make_uint2(bv1[0], bv1[1]);
     }
@@ -2256,6 +2336,19 @@ void launch_gemv(int group_m, int K, dim3 grid, cudaStream_t stream,
       if (ksplit == 1 && (ktiles_total & 3) == 0) {                           \
         if constexpr (KK >= 4) {                                              \
           if (coop_n64_mode >= 2 && (n % 64) == 0) {                          \
+            if constexpr ((KK == 4 || KK == 5) && CB == kCodebookMul1) {      \
+              static const bool funnel = [] {                                 \
+                const char* value = std::getenv("VLLM_EXL3_M32_FUNNEL");      \
+                return value && std::atoi(value) == 1;                        \
+              }();                                                            \
+              if (funnel) {                                                   \
+                exl3_gemm_grouped_coop_m32n64_regreuse_kernel<KK, CB, true>   \
+                    <<<dim3(n / 64, grid.y, 1), 128, 0, stream>>>(            \
+                        tr, ids, rows, x, y, k, n, ew, count, S,              \
+                        ktiles_total, tr2, x2, y2);                           \
+                return;                                                       \
+              }                                                               \
+            }                                                                 \
             exl3_gemm_grouped_coop_m32n64_regreuse_kernel<KK, CB>             \
                 <<<dim3(n / 64, grid.y, 1), 128, 0, stream>>>(                \
                     tr, ids, rows, x, y, k, n, ew, count, S, ktiles_total,    \
@@ -2307,6 +2400,52 @@ void launch_gemv(int group_m, int K, dim3 grid, cudaStream_t stream,
                                                ew, count, S, ktiles_total,    \
                                                tr2, x2, y2);                  \
       } else {                                                                \
+        if constexpr ((KK == 4 || KK == 5) && CB == kCodebookMul1) {          \
+          static const bool paired = [] {                                     \
+            const char* value = std::getenv(                                  \
+                KK == 4 ? "VLLM_EXL3_K4_VECTOR" : "VLLM_EXL3_K5_PAIRS");    \
+            return value && std::atoi(value) == 1;                            \
+          }();                                                                \
+          const auto address = reinterpret_cast<uintptr_t>(tr) |              \
+                               reinterpret_cast<uintptr_t>(tr2);              \
+          if (paired && kt % kPrefetch == 0 && (KK == 5 || !(address & 15))) {\
+            static const int mode = [] {                                      \
+              const char* value = std::getenv("VLLM_EXL3_M8_LAYOUT");         \
+              return value ? std::atoi(value) : 0;                            \
+            }();                                                              \
+            const auto outputs = reinterpret_cast<uintptr_t>(y) |             \
+                                 reinterpret_cast<uintptr_t>(y2);             \
+            const bool packed = (mode & 2) && !(outputs & 7);                 \
+            if constexpr (KK == 5) {                                          \
+              if ((mode & 1) && !(address & 7)) {                             \
+                if (packed) {                                                 \
+                  exl3_gemv_grouped_kernel<KK, false, CB, true, true, true>   \
+                      <<<grid, kWarps * 32, 0, stream>>>(                     \
+                          tr, ids, rows, x, y, k, n, kt, ew, count, S,        \
+                          ktiles_total, tr2, x2, y2);                         \
+                } else {                                                      \
+                  exl3_gemv_grouped_kernel<KK, false, CB, true, true>         \
+                      <<<grid, kWarps * 32, 0, stream>>>(                     \
+                          tr, ids, rows, x, y, k, n, kt, ew, count, S,        \
+                          ktiles_total, tr2, x2, y2);                         \
+                }                                                             \
+                return;                                                       \
+              }                                                               \
+            }                                                                 \
+            if (packed) {                                                     \
+              exl3_gemv_grouped_kernel<KK, false, CB, true, false, true>      \
+                  <<<grid, kWarps * 32, 0, stream>>>(                         \
+                      tr, ids, rows, x, y, k, n, kt, ew, count, S,            \
+                      ktiles_total, tr2, x2, y2);                             \
+              return;                                                         \
+            }                                                                 \
+            exl3_gemv_grouped_kernel<KK, false, CB, true>                     \
+                <<<grid, kWarps * 32, 0, stream>>>(                           \
+                    tr, ids, rows, x, y, k, n, kt, ew, count, S,              \
+                    ktiles_total, tr2, x2, y2);                               \
+            return;                                                           \
+          }                                                                   \
+        }                                                                     \
         exl3_gemv_grouped_kernel<KK, kColMajor, CB>                           \
             <<<grid, kWarps * 32, 0, stream>>>(tr, ids, rows, x, y, k, n, kt, \
                                                ew, count, S, ktiles_total,    \
