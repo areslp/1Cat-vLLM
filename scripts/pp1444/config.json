@@ -1,0 +1,59 @@
+{
+  "model": "/home/l/models/pp1388-exl3-candidate-B-view",
+  "tensor_parallel_size": 4,
+  "enable_expert_parallel": true,
+  "expert_placement_strategy": "round_robin",
+  "dtype": "half",
+  "kv_cache_dtype": "float16",
+  "decode_context_parallel_size": 2,
+  "mamba_cache_mode": "align",
+  "max_model_len": 262144,
+  "max_num_seqs": 16,
+  "max_num_batched_tokens": 4096,
+  "gpu_memory_utilization": 0.91,
+  "attention_backend": "FLASH_ATTN_V100",
+  "enable_prefix_caching": true,
+  "partial_prefix_cache": true,
+  "block_size": 2048,
+  "mamba_block_size": 2048,
+  "mixed_prefill_step_latency_ms": 0,
+  "mamba_ssm_cache_dtype": "float32",
+  "language_model_only": true,
+  "trust_remote_code": true,
+  "seed": 0,
+  "enforce_eager": false,
+  "compilation_config": {
+    "inductor_compile_config": {
+      "autotune_lookup_table": {
+        "d3199d100980e6c6b64f0284b7502184baad0d73cd845b64b894f96e08f69b4d": {
+          "XBLOCK": 8,
+          "R0_BLOCK": 256,
+          "num_warps": 16,
+          "num_stages": 1
+        }
+      }
+    }
+  },
+  "kernel_config": {
+    "sm70_hcx": true,
+    "sm70_qsa_prep": true,
+    "sm70_hcx_local_schedule": true,
+    "hc_weight_storage": "replicated",
+    "qsa_host_kv": true,
+    "qsa_host_kv_dtype": "int8_per_token_head",
+    "qsa_host_kv_draft_dtype": "int8_per_token_head",
+    "qsa_host_kv_hot_dtype": "int8_per_token_head",
+    "qsa_host_kv_hot_tokens": 262144,
+    "qsa_host_kv_prefill_stage_tokens": 262144,
+    "qsa_host_kv_trim_warmup_cache": true,
+    "qsa_host_kv_state_blocks": 200,
+    "qsa_host_kv_history_blocks": 1280,
+    "qsa_host_kv_draft_hot_tokens": 131072,
+    "qsa_host_indexer_history": false
+  },
+  "speculative_config": {
+    "method": "mtp",
+    "num_speculative_tokens": 5,
+    "draft_sample_method": "greedy"
+  }
+}

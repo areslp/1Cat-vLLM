@@ -303,6 +303,22 @@ __global__ void __launch_bounds__(kThreads)
   advance_counters(counters, seq);
 }
 
+__device__ __forceinline__ void signal_and_wait_4(unsigned* flags, int parity,
+                                                  int rank, unsigned seq) {
+  if (threadIdx.x == 0) {
+    store_flag_volatile(flag_ptr(flags, parity, rank, blockIdx.x), seq);
+  }
+  if (threadIdx.x < 32) {
+    __syncwarp();
+    if (threadIdx.x < 3) {
+      const int peer = (rank + 1 + threadIdx.x) & 3;
+      const unsigned* ready = flag_ptr(flags, parity, peer, blockIdx.x);
+      while (load_flag_volatile(ready) != seq) {
+      }
+    }
+  }
+}
+
 // ---------------- 4-rank NUMA-Local 2-Phase Striped kernel ----------------
 // Each rank owns its own NUMA-local input slot AND NUMA-local output slot
 // (no remote QPI writes in Phase 2!).
@@ -330,27 +346,27 @@ __global__ void __launch_bounds__(kThreads)
   int4* my_out_slot =
       out_data + static_cast<size_t>(parity * 4 + rank) * slot_int4;
 
-  const int per_block = (n8 + gridDim.x - 1) / gridDim.x;
+  const int span = (n8 + gridDim.x - 1) / gridDim.x;
+  const int per_block = (span + 31) & ~31;
   const int begin = blockIdx.x * per_block;
   const int end = min(n8, begin + per_block);
   const int len = max(0, end - begin);
-  const int sub = (len + 3) >> 2;
+  const int sub = ((len + 31) >> 5) * 8;
 
-  // Phase 1: publish full block slice to own NUMA-local host slot
-  for (int i = begin + threadIdx.x; i < end; i += kThreads) {
-    my_slot[i] = kSum2 ? add_half8(x[i], x2[i]) : x[i];
+  const int peers[3] = {(rank + 1) & 3, (rank + 2) & 3, (rank + 3) & 3};
+  int starts[3];
+#pragma unroll
+  for (int peer = 0; peer < 3; ++peer) {
+    starts[peer] = min(end, begin + peers[peer] * sub);
+    const int limit = min(end, starts[peer] + sub);
+    for (int index = starts[peer] + threadIdx.x; index < limit;
+         index += kThreads) {
+      my_slot[index] = kSum2 ? add_half8(x[index], x2[index]) : x[index];
+    }
   }
   __threadfence_system();
   __syncthreads();
-  if (threadIdx.x == 0) {
-    store_flag_volatile(flag_ptr(flags1, parity, rank, blockIdx.x), seq);
-    const unsigned* pf0 = flag_ptr(flags1, parity, (rank + 1) & 3, blockIdx.x);
-    const unsigned* pf1 = flag_ptr(flags1, parity, (rank + 2) & 3, blockIdx.x);
-    const unsigned* pf2 = flag_ptr(flags1, parity, (rank + 3) & 3, blockIdx.x);
-    while (load_flag_volatile(pf0) != seq || load_flag_volatile(pf1) != seq ||
-           load_flag_volatile(pf2) != seq) {
-    }
-  }
+  signal_and_wait_4(flags1, parity, rank, seq);
   __syncthreads();
 
   // Phase 2: reduce THIS rank's 1/4 sub-slice and write to own NUMA-local out slot
@@ -368,27 +384,24 @@ __global__ void __launch_bounds__(kThreads)
   }
   __threadfence_system();
   __syncthreads();
-  if (threadIdx.x == 0) {
-    store_flag_volatile(flag_ptr(flags2, parity, rank, blockIdx.x), seq);
-    const unsigned* pf0 = flag_ptr(flags2, parity, (rank + 1) & 3, blockIdx.x);
-    const unsigned* pf1 = flag_ptr(flags2, parity, (rank + 2) & 3, blockIdx.x);
-    const unsigned* pf2 = flag_ptr(flags2, parity, (rank + 3) & 3, blockIdx.x);
-    while (load_flag_volatile(pf0) != seq || load_flag_volatile(pf1) != seq ||
-           load_flag_volatile(pf2) != seq) {
-    }
-  }
+  signal_and_wait_4(flags2, parity, rank, seq);
   __syncthreads();
 
   // Phase 3: gather the 3 peers' reduced sub-slices from their NUMA-local out slots
+  for (int offset = threadIdx.x; offset < sub; offset += kThreads) {
+    int4 values[3];
 #pragma unroll
-  for (int step = 1; step < 4; ++step) {
-    const int p = (rank + step) & 3;
-    const int p_beg = min(end, begin + p * sub);
-    const int p_end = min(end, p_beg + sub);
-    const int4* peer_out =
-        out_data + static_cast<size_t>(parity * 4 + p) * slot_int4;
-    for (int i = p_beg + threadIdx.x; i < p_end; i += kThreads) {
-      out[i] = load_volatile(peer_out + i);
+    for (int peer = 0; peer < 3; ++peer) {
+      const int index = starts[peer] + offset;
+      if (index < end) {
+        const size_t slot = static_cast<size_t>(parity * 4 + peers[peer]);
+        values[peer] = load_volatile(out_data + slot * slot_int4 + index);
+      }
+    }
+#pragma unroll
+    for (int peer = 0; peer < 3; ++peer) {
+      const int index = starts[peer] + offset;
+      if (index < end) out[index] = values[peer];
     }
   }
   advance_counters(counters, seq);
@@ -688,7 +701,8 @@ void launch_host_reduce(torch::Tensor output, torch::Tensor input,
           ch.counters);
     } else if (mode == 1) {
       const int blocks = std::max(
-          1, std::min(ch.max_blocks, (n8 + (kThreads * 4) - 1) / (kThreads * 4)));
+          1,
+          std::min(ch.max_blocks, (n8 + (kThreads * 8) - 1) / (kThreads * 8)));
       host_reduce_kernel_4_striped<kSum2><<<blocks, kThreads, 0, stream>>>(
           x_ptr, x2_ptr, out_ptr, n8, flags1, flags2, in_data, out_data,
           ch.rank, slot_int4, ch.counters);
